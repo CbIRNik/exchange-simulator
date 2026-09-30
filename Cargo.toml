@@ -1,6 +1,49 @@
+# --- Workspace ---
+[workspace]
+members = [
+  # "crates/*",
+]
+resolver = "3"
+
+[workspace.dependencies]
+
+[workspace.package]
+edition = "2024"
+readme = "README.md"
+
+## --- Optimization profiles ---
+[profile.dev]
+opt-level = 0
+debug = true
+incremental = true
+strip = "none"
+lto = false
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 16
+strip = true
+lto = "thin"
+opt-level = 3
+panic = "abort"
+debug = false
+incremental = false
+
+[profile.release-optimized]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+
+# --- Package ---
 [package]
 name = "backtest"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+readme.workspace = true
 
 [dependencies]
+# match-engine = { git = "https://github.com/desme-stock-market/match-engine" }
+arena-allocator = { git = "http://77.239.127.114/desme-trading/arena-allocator" } 
