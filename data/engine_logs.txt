@@ -1,0 +1,207 @@
+[CORE] CoreEngine initialized (self_trade=Skip)
+[POLICY] amount | price | post_only(market/limit+BBO) | liquidity(FOK) | price_match | self_trade
+[MATCHER] hard_match FIFO (price-time priority)
+
+#1   [cid:00001001] [44444444] BUY  2        MARKET
+     x CANCELLED (IocExpired, left=2)
+     BBO: - x -
+
+#2   [cid:00001002] [33333333] SELL 5        LIMIT 99.00 IOC
+     x CANCELLED (IocExpired, left=5)
+     BBO: - x -
+
+#3   [cid:00001003] [33333333] BUY  1        LIMIT 105.00 FOK
+     x CANCELLED (FokLiquidityShortage, left=1)
+     BBO: - x -
+
+#4   [cid:00001004] [11111111] SELL 10       LIMIT 100.20 GTC [POST_ONLY]
+     + PLACED SELL 10 @ 100.20 (cid:00001004)
+     BBO: - x 100.20
+
+#5   [cid:00001005] [22222222] SELL 5        LIMIT 100.20 GTC [POST_ONLY]
+     + PLACED SELL 5 @ 100.20 (cid:00001005)
+     BBO: - x 100.20
+
+#6   [cid:00001006] [11111111] SELL 12       LIMIT 100.50 GTC [POST_ONLY]
+     + PLACED SELL 12 @ 100.50 (cid:00001006)
+     BBO: - x 100.20
+
+#7   [cid:00001007] [11111111] BUY  8        LIMIT 99.80 GTC [POST_ONLY]
+     + PLACED BUY 8 @ 99.80 (cid:00001007)
+     BBO: 99.80 x 100.20
+
+#8   [cid:00001008] [22222222] BUY  10       LIMIT 99.50 GTC [POST_ONLY]
+     + PLACED BUY 10 @ 99.50 (cid:00001008)
+     BBO: 99.80 x 100.20
+
+#9   [cid:00001009] [11111111] BUY  6        LIMIT 99.80 GTC
+     + PLACED BUY 6 @ 99.80 (cid:00001009)
+     BBO: 99.80 x 100.20
+
+#10  [cid:00001010] [44444444] BUY  4        LIMIT 100.20 GTC
+     * TRADE #0 : 4 @ 100.20  (maker cid:00001004 <- taker cid:00001010, buyer [44444444], seller [11111111])
+     BBO: 99.80 x 100.20
+
+#11  [cid:00001011] [44444444] BUY  7        LIMIT 100.20 GTC
+     * TRADE #1 : 6 @ 100.20  (maker cid:00001004 <- taker cid:00001011, buyer [44444444], seller [11111111])
+     * TRADE #2 : 1 @ 100.20  (maker cid:00001005 <- taker cid:00001011, buyer [44444444], seller [22222222])
+     BBO: 99.80 x 100.20
+
+#12  [cid:00001012] [33333333] BUY  10       MARKET
+     * TRADE #3 : 4 @ 100.20  (maker cid:00001005 <- taker cid:00001012, buyer [33333333], seller [22222222])
+     * TRADE #4 : 6 @ 100.50  (maker cid:00001006 <- taker cid:00001012, buyer [33333333], seller [11111111])
+     BBO: 99.80 x 100.50
+
+#13  [cid:00001013] [22222222] SELL 5        LIMIT 100.30 GTC
+     + PLACED SELL 5 @ 100.30 (cid:00001013)
+     BBO: 99.80 x 100.30
+
+#14  [cid:00001014] [33333333] BUY  15       LIMIT 100.60 GTC
+     * TRADE #5 : 5 @ 100.30  (maker cid:00001013 <- taker cid:00001014, buyer [33333333], seller [22222222])
+     * TRADE #6 : 6 @ 100.50  (maker cid:00001006 <- taker cid:00001014, buyer [33333333], seller [11111111])
+     + PLACED BUY 4 @ 100.60 (cid:00001014)
+     BBO: 100.60 x -
+
+#15  [cid:00001015] [11111111] SELL 10       LIMIT 101.00 GTC
+     + PLACED SELL 10 @ 101.00 (cid:00001015)
+     BBO: 100.60 x 101.00
+
+#16  [cid:00001016] [22222222] SELL 15       LIMIT 101.20 GTC
+     + PLACED SELL 15 @ 101.20 (cid:00001016)
+     BBO: 100.60 x 101.00
+
+#17  [cid:00001017] [22222222] SELL 20       LIMIT 99.70 GTC
+     * TRADE #7 : 4 @ 100.60  (maker cid:00001014 <- taker cid:00001017, buyer [33333333], seller [22222222])
+     * TRADE #8 : 8 @ 99.80  (maker cid:00001007 <- taker cid:00001017, buyer [11111111], seller [22222222])
+     * TRADE #9 : 6 @ 99.80  (maker cid:00001009 <- taker cid:00001017, buyer [11111111], seller [22222222])
+     + PLACED SELL 2 @ 99.70 (cid:00001017)
+     BBO: 99.50 x 99.70
+
+#18  [cid:00001018] [11111111] BUY  5        LIMIT 99.60 GTC
+     + PLACED BUY 5 @ 99.60 (cid:00001018)
+     BBO: 99.60 x 99.70
+
+#19  [cid:00001019] [44444444] BUY  1.5      LIMIT 99.70 IOC
+     * TRADE #10: 1.5 @ 99.70  (maker cid:00001017 <- taker cid:00001019, buyer [44444444], seller [22222222])
+     BBO: 99.60 x 99.70
+
+#20  [cid:00001020] [33333333] BUY  3        LIMIT 100.00 IOC
+     * TRADE #11: 0.5 @ 99.70  (maker cid:00001017 <- taker cid:00001020, buyer [33333333], seller [22222222])
+     x CANCELLED (IocExpired, left=2.5)
+     BBO: 99.60 x 101.00
+
+#21  [cid:00001021] [33333333] BUY  2        LIMIT 100.50 IOC
+     x CANCELLED (IocExpired, left=2)
+     BBO: 99.60 x 101.00
+
+#22  [cid:00001022] [33333333] SELL 15.000001 LIMIT 99.50 FOK
+     x CANCELLED (FokLiquidityShortage, left=15.000001)
+     BBO: 99.60 x 101.00
+
+#23  [cid:00001023] [33333333] SELL 15       LIMIT 99.50 FOK
+     * TRADE #12: 5 @ 99.60  (maker cid:00001018 <- taker cid:00001023, buyer [11111111], seller [33333333])
+     * TRADE #13: 10 @ 99.50  (maker cid:00001008 <- taker cid:00001023, buyer [22222222], seller [33333333])
+     BBO: - x 101.00
+
+#24  [cid:00001024] [22222222] BUY  10       LIMIT 100.00 GTC [POST_ONLY]
+     + PLACED BUY 10 @ 100.00 (cid:00001024)
+     BBO: 100.00 x 101.00
+
+#25  [cid:00001025] [22222222] BUY  2        LIMIT 101.00 GTC [POST_ONLY]
+     ! REJECTED (PostOnlyViolation)
+     BBO: 100.00 x 101.00
+
+#26  [cid:00001026] [44444444] BUY  3        LIMIT 101.50 GTC [POST_ONLY]
+     ! REJECTED (PostOnlyViolation)
+     BBO: 100.00 x 101.00
+
+#27  [cid:00001027] [11111111] BUY  1        LIMIT 100.50 IOC [POST_ONLY]
+     ! REJECTED (PostOnlyViolation)
+     BBO: 100.00 x 101.00
+
+#28  [cid:00001028] [11111111] BUY  1        LIMIT 100.50 FOK [POST_ONLY]
+     ! REJECTED (PostOnlyViolation)
+     BBO: 100.00 x 101.00
+
+#29  [cid:00001029] [11111111] BUY  2        LIMIT 101.00 GTC [POST_ONLY]
+     ! REJECTED (PostOnlyViolation)
+     BBO: 100.00 x 101.00
+
+#30  [cid:00001030] [11111111] SELL 10       LIMIT 100.80 GTC
+     + PLACED SELL 10 @ 100.80 (cid:00001030)
+     BBO: 100.00 x 100.80
+
+#31  [cid:00001031] [22222222] SELL 5        LIMIT 100.80 GTC
+     + PLACED SELL 5 @ 100.80 (cid:00001031)
+     BBO: 100.00 x 100.80
+
+#32  [cid:00001032] [11111111] BUY  12       LIMIT 100.80 FOK
+     x CANCELLED (FokLiquidityShortage, left=12)
+     BBO: 100.00 x 100.80
+
+#33  [cid:00001033] [11111111] BUY  3        LIMIT 100.90 GTC
+     * TRADE #14: 3 @ 100.80  (maker cid:00001031 <- taker cid:00001033, buyer [11111111], seller [22222222])
+     BBO: 100.00 x 100.80
+
+#34  [cid:00001034] [22222222] SELL 2        LIMIT 100.90 GTC
+     + PLACED SELL 2 @ 100.90 (cid:00001034)
+     BBO: 100.00 x 100.80
+
+#35  [cid:00001035] [11111111] BUY  5        MARKET
+     * TRADE #15: 2 @ 100.80  (maker cid:00001031 <- taker cid:00001035, buyer [11111111], seller [22222222])
+     * TRADE #16: 2 @ 100.90  (maker cid:00001034 <- taker cid:00001035, buyer [11111111], seller [22222222])
+     * TRADE #17: 1 @ 101.20  (maker cid:00001016 <- taker cid:00001035, buyer [11111111], seller [22222222])
+     BBO: 100.00 x 100.80
+
+#36  [cid:00001036] [22222222] BUY  30       MARKET
+     * TRADE #18: 10 @ 100.80  (maker cid:00001030 <- taker cid:00001036, buyer [22222222], seller [11111111])
+     * TRADE #19: 10 @ 101.00  (maker cid:00001015 <- taker cid:00001036, buyer [22222222], seller [11111111])
+     x CANCELLED (IocExpired, left=10)
+     BBO: 100.00 x 101.20
+
+#37  [cid:00001037] [55555555] BUY  0        LIMIT 100.00 GTC
+     ! REJECTED (InvalidAmount)
+     BBO: 100.00 x 101.20
+
+#38  [cid:00001038] [55555555] SELL 0        MARKET
+     ! REJECTED (InvalidAmount)
+     BBO: 100.00 x 101.20
+
+#39  [cid:00001039] [55555555] BUY  1        LIMIT 0 GTC
+     ! REJECTED (InvalidPrice)
+     BBO: 100.00 x 101.20
+
+#40  [cid:00001040] [55555555] SELL 1        LIMIT -10.50 GTC
+     ! REJECTED (InvalidPrice)
+     BBO: 100.00 x 101.20
+
+#41  [cid:00001041] [11111111] BUY  10       LIMIT 95.00 GTC
+     + PLACED BUY 10 @ 95.00 (cid:00001041)
+     BBO: 100.00 x 101.20
+
+#42  [cid:00001041] [55555555] BUY  20       LIMIT 95.00 GTC
+     + PLACED BUY 20 @ 95.00 (cid:00001041)
+     BBO: 100.00 x 101.20
+
+#43  [cid:00001041] [55555555] BUY  5        LIMIT 96.00 GTC
+     + PLACED BUY 5 @ 96.00 (cid:00001041)
+     BBO: 100.00 x 101.20
+
+#44  [cid:00001042] [22222222] BUY  2        LIMIT 94.00 GTC
+     + PLACED BUY 2 @ 94.00 (cid:00001042)
+     BBO: 100.00 x 101.20
+
+#45  [cid:00000500] [44444444] BUY  2        LIMIT 94.00 GTC
+     + PLACED BUY 2 @ 94.00 (cid:00000500)
+     BBO: 100.00 x 101.20
+
+[FINAL BOOK]
+BIDS:  BOOK_SIDE best=100.00
+     · 0:12 [cid:00001024] [22222222] 10 @ 100.00
+     · 0:18 [cid:00001041] [55555555] 5 @ 96.00
+     · 0:16 [cid:00001041] [11111111] 10 @ 95.00
+     · 0:17 [cid:00001041] [55555555] 20 @ 95.00
+     · 0:19 [cid:00001042] [22222222] 2 @ 94.00
+     · 0:20 [cid:00000500] [44444444] 2 @ 94.00
+ASKS:  BOOK_SIDE best=101.20
+     · 0:9 [cid:00001016] [22222222] 14 @ 101.20
