@@ -1,2 +1,2 @@
-[DIFF SUMMARY] total_steps=45 matched=45 mismatched=0 book_diff=false
+[DIFF SUMMARY] total_steps=60 matched=60 mismatched=0 book_diff=false
 OK: no differences found.
