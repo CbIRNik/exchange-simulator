@@ -208,39 +208,37 @@ fn collect_from_channel(rx: &Receiver<TickOutput>, deadline: Option<Instant>) ->
         return TickDecision::Ready(ready_cmds);
     }
 
-    loop {
-        let msg = match deadline {
-            None => match rx.recv() {
-                Ok(m) => m,
-                Err(_) => return TickDecision::Ready(ready_cmds),
-            },
-            Some(dl) => {
-                let now = Instant::now();
-                if now >= dl {
-                    return TickDecision::NotReady;
-                }
-                match rx.recv_timeout(dl.saturating_duration_since(now)) {
-                    Ok(m) => m,
-                    Err(RecvTimeoutError::Timeout) => return TickDecision::NotReady,
-                    Err(RecvTimeoutError::Disconnected) => return TickDecision::Ready(ready_cmds),
-                }
-            }
-        };
-
-        match msg.status {
-            TickStatus::Ready => {
-                ready_cmds.extend(msg.commands);
-                while let Ok(extra) = rx.try_recv() {
-                    if matches!(extra.status, TickStatus::Ready) {
-                        ready_cmds.extend(extra.commands);
-                    }
-                }
-                return TickDecision::Ready(ready_cmds);
-            }
-            TickStatus::NotReady => {
-                // Explicit `NotReady` lets the tick proceed immediately without burning budget.
+    let msg = match deadline {
+        None => match rx.recv() {
+            Ok(m) => m,
+            Err(_) => return TickDecision::Ready(ready_cmds),
+        },
+        Some(dl) => {
+            let now = Instant::now();
+            if now >= dl {
                 return TickDecision::NotReady;
             }
+            match rx.recv_timeout(dl.saturating_duration_since(now)) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Timeout) => return TickDecision::NotReady,
+                Err(RecvTimeoutError::Disconnected) => return TickDecision::Ready(ready_cmds),
+            }
+        }
+    };
+
+    match msg.status {
+        TickStatus::Ready => {
+            ready_cmds.extend(msg.commands);
+            while let Ok(extra) = rx.try_recv() {
+                if matches!(extra.status, TickStatus::Ready) {
+                    ready_cmds.extend(extra.commands);
+                }
+            }
+            TickDecision::Ready(ready_cmds)
+        }
+        TickStatus::NotReady => {
+            // Explicit `NotReady` lets the tick proceed immediately without burning budget.
+            TickDecision::NotReady
         }
     }
 }

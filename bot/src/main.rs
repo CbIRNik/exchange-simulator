@@ -3,7 +3,7 @@ use std::time::Duration;
 use clock::SimClock;
 use exchange::{Asset, Exchange, FeeSchedule, MarketPayload, MarketSpec, SpotExchange, Symbol};
 use gateway::{
-    BotAccountConfig, BotCommand, BotEvent, SyncBot, ThinkPolicy, TickConfig, TickInput, Gateway,
+    BotAccountConfig, BotCommand, BotEvent, Gateway, SyncBot, ThinkPolicy, TickConfig, TickInput,
 };
 use match_engine::{
     Amount, ClientOrderId, OrderSide, OrderType, Price, SelfTradeAction, TimeInForce,
@@ -314,7 +314,8 @@ fn main() {
     let mut gateway = Gateway::new(exchange, clock.clone());
 
     gateway.register_sync_bot(
-        BotAccountConfig::new(fast_mm_id, 150 * US, 150 * US).with_think_policy(ThinkPolicy::Blocking),
+        BotAccountConfig::new(fast_mm_id, 150 * US, 150 * US)
+            .with_think_policy(ThinkPolicy::Blocking),
         MarketMakerBot::new(symbol.clone(), 0x1000_0000, 2, 100, Amount(ONE_BTC / 2)),
     );
     gateway.register_sync_bot(
