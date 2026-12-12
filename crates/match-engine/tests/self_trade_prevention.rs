@@ -40,8 +40,9 @@ fn limit(
 
 #[test]
 fn stp_skip_skips_entire_self_level_matches_deeper_and_rests_remainder() {
-    let mut engine = MatchEngine::new(EngineConfig {
+    let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
         self_trade_action: SelfTradeAction::Skip,
+        ..EngineConfig::default()
     });
 
     // User 1 places best ask @ 100.00 (entire level is self-only)
@@ -77,8 +78,9 @@ fn stp_skip_skips_entire_self_level_matches_deeper_and_rests_remainder() {
 
 #[test]
 fn stp_skip_same_level_mixed_self_and_other_orders_and_fok_interaction() {
-    let mut engine = MatchEngine::new(EngineConfig {
+    let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
         self_trade_action: SelfTradeAction::Skip,
+        ..EngineConfig::default()
     });
 
     // Level 100.00: [self(5), other(5), self(5), other(5)]
@@ -123,8 +125,9 @@ fn stp_skip_same_level_mixed_self_and_other_orders_and_fok_interaction() {
 
 #[test]
 fn stp_allow_permits_self_trade_and_counts_own_liquidity_in_fok() {
-    let mut engine = MatchEngine::new(EngineConfig {
+    let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
         self_trade_action: SelfTradeAction::Allow,
+        ..EngineConfig::default()
     });
 
     engine.process(limit(1, 1, OrderSide::Sell, 10, "100.00", TimeInForce::GTC));
@@ -139,8 +142,9 @@ fn stp_allow_permits_self_trade_and_counts_own_liquidity_in_fok() {
 #[ignore = "not implemented: SelfTradeAction::CancelMaker"]
 #[test]
 fn stp_cancel_maker_cancels_resting_self_order_and_continues() {
-    let mut engine = MatchEngine::new(EngineConfig {
+    let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
         self_trade_action: SelfTradeAction::CancelMaker,
+        ..EngineConfig::default()
     });
 
     engine.process(limit(1, 1, OrderSide::Sell, 5, "100.00", TimeInForce::GTC));
@@ -161,8 +165,9 @@ fn stp_cancel_maker_cancels_resting_self_order_and_continues() {
 #[ignore = "not implemented: SelfTradeAction::CancelTaker"]
 #[test]
 fn stp_cancel_taker_cancels_incoming_order_and_keeps_maker() {
-    let mut engine = MatchEngine::new(EngineConfig {
+    let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
         self_trade_action: SelfTradeAction::CancelTaker,
+        ..EngineConfig::default()
     });
 
     engine.process(limit(1, 1, OrderSide::Sell, 5, "100.00", TimeInForce::GTC));
@@ -178,8 +183,9 @@ fn stp_cancel_taker_cancels_incoming_order_and_keeps_maker() {
 #[ignore = "not implemented: SelfTradeAction::CancelBoth"]
 #[test]
 fn stp_cancel_both_cancels_maker_and_taker() {
-    let mut engine = MatchEngine::new(EngineConfig {
+    let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
         self_trade_action: SelfTradeAction::CancelBoth,
+        ..EngineConfig::default()
     });
 
     engine.process(limit(1, 1, OrderSide::Sell, 5, "100.00", TimeInForce::GTC));

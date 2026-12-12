@@ -1,6 +1,7 @@
 #[macro_use]
 mod macros;
 
+pub mod contract;
 pub mod matcher;
 pub mod policies;
 pub mod sequential;
@@ -12,13 +13,14 @@ use std::cmp::Reverse;
 use smallvec::{SmallVec, smallvec};
 
 use crate::core::{
+    contract::Core,
     matcher::Matcher,
     policies::PolicyChecker,
     sequential::{OrderId, Sequential, TradeId},
     storage::BookSide,
     types::{
-        BookOrder, CancelReason, CoreConfig, CoreEvent, CoreOrder, OrderSide, Price, ProcessOrder,
-        TimeInForce,
+        Amount, BookOrder, CancelReason, CoreConfig, CoreEvent, CoreOrder, OrderSide, Price,
+        ProcessOrder, TimeInForce,
     },
 };
 
@@ -176,5 +178,51 @@ impl CoreEngine {
             }
         }
         events
+    }
+}
+
+impl Core for CoreEngine {
+    fn new(config: CoreConfig) -> Self {
+        CoreEngine::new(config)
+    }
+
+    fn process(&mut self, order: CoreOrder) -> SmallVec<[CoreEvent; 16]> {
+        CoreEngine::process(self, order)
+    }
+
+    fn cancel(&mut self, order_id: OrderId, side: OrderSide) -> Option<CoreEvent> {
+        CoreEngine::cancel(self, order_id, side)
+    }
+
+    fn best_bid(&self) -> Option<Price> {
+        self.bids.best_price()
+    }
+
+    fn best_ask(&self) -> Option<Price> {
+        self.asks.best_price()
+    }
+
+    fn best_bid_level(&self) -> Option<(Price, Amount)> {
+        self.bids.best_level()
+    }
+
+    fn best_ask_level(&self) -> Option<(Price, Amount)> {
+        self.asks.best_level()
+    }
+
+    fn bid_levels(&self) -> impl Iterator<Item = (Price, Amount)> + '_ {
+        self.bids.levels()
+    }
+
+    fn ask_levels(&self) -> impl Iterator<Item = (Price, Amount)> + '_ {
+        self.asks.levels()
+    }
+
+    fn bid_orders(&self) -> impl Iterator<Item = &BookOrder> + '_ {
+        self.bids.iter()
+    }
+
+    fn ask_orders(&self) -> impl Iterator<Item = &BookOrder> + '_ {
+        self.asks.iter()
     }
 }

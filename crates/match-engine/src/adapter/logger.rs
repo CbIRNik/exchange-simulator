@@ -7,12 +7,13 @@ use crate::{
     adapter::{
         MatchEngine,
         external::{
-            ClientOrderId, EngineEvent, IncomingOrder, OrderType, Price, Trade,
+            ClientOrderId, DEFAULT_PRICE_SCALE, EngineEvent, IncomingOrder, OrderType, Price, Trade,
             core_price_to_decimal,
         },
     },
     core::{
         CoreEngine,
+        contract::Core,
         matcher::Matcher,
         policies::PolicyChecker,
         sequential::TradeId,
@@ -82,8 +83,8 @@ fn fmt_price(price: Price) -> String {
     }
 }
 
-fn fmt_core_price(price: CorePrice) -> String {
-    fmt_price(core_price_to_decimal(price))
+fn fmt_core_price(price: CorePrice, price_scale: u32) -> String {
+    fmt_price(core_price_to_decimal(price, price_scale))
 }
 
 fn fmt_side(side: OrderSide) -> &'static str {
@@ -130,7 +131,7 @@ impl Logger for BookOrder {
             self.order_id.seq,
             short_uuid(self.user_id),
             fmt_amount(self.amount),
-            fmt_core_price(self.price)
+            fmt_core_price(self.price, DEFAULT_PRICE_SCALE)
         );
     }
 }
@@ -204,7 +205,7 @@ impl<K: PriceKey> Logger for BookSide<K> {
     fn log_to(&self, out: &mut String) {
         let best = self
             .best_price()
-            .map(fmt_core_price)
+            .map(|p| fmt_core_price(p, DEFAULT_PRICE_SCALE))
             .unwrap_or_else(|| "-".to_string());
         let _ = writeln!(out, "  BOOK_SIDE best={best}");
         for order in self.iter() {
@@ -241,20 +242,26 @@ impl Logger for CoreEngine {
     }
 }
 
-impl Logger for MatchEngine {
+impl<C: Core + Logger> Logger for MatchEngine<C> {
     fn log_to(&self, out: &mut String) {
         self.core().log_to(out);
     }
 }
 
-impl MatchEngine {
-    fn log_book_side<K: PriceKey>(&self, label: &str, book: &BookSide<K>, out: &mut String) {
-        let best = book
-            .best_price()
-            .map(fmt_core_price)
+impl<C: Core> MatchEngine<C> {
+    fn log_book_side_orders<'a>(
+        &self,
+        label: &str,
+        best: Option<CorePrice>,
+        orders: impl Iterator<Item = &'a BookOrder>,
+        out: &mut String,
+    ) {
+        let scale = self.config.price_scale;
+        let best = best
+            .map(|p| fmt_core_price(p, scale))
             .unwrap_or_else(|| "-".to_string());
         let _ = writeln!(out, "{label}:  BOOK_SIDE best={best}");
-        for order in book.iter() {
+        for order in orders {
             let cid = self
                 .id_map()
                 .get(order.order_id)
@@ -268,15 +275,25 @@ impl MatchEngine {
                 cid,
                 short_uuid(order.user_id),
                 fmt_amount(order.amount),
-                fmt_core_price(order.price)
+                fmt_core_price(order.price, scale)
             );
         }
     }
 
     pub fn log_book(&self, out: &mut String) {
         let _ = writeln!(out, "\n[FINAL BOOK]");
-        self.log_book_side("BIDS", self.core().bids(), out);
-        self.log_book_side("ASKS", self.core().asks(), out);
+        self.log_book_side_orders(
+            "BIDS",
+            self.core().best_bid(),
+            self.core().bid_orders(),
+            out,
+        );
+        self.log_book_side_orders(
+            "ASKS",
+            self.core().best_ask(),
+            self.core().ask_orders(),
+            out,
+        );
     }
 
     pub fn process_logged(
@@ -291,17 +308,16 @@ impl MatchEngine {
         let events = self.process(order);
         events.as_slice().log_to(out);
 
+        let scale = self.config.price_scale;
         let best_bid = self
             .core()
-            .bids()
-            .best_price()
-            .map(fmt_core_price)
+            .best_bid()
+            .map(|p| fmt_core_price(p, scale))
             .unwrap_or_else(|| "-".to_string());
         let best_ask = self
             .core()
-            .asks()
-            .best_price()
-            .map(fmt_core_price)
+            .best_ask()
+            .map(|p| fmt_core_price(p, scale))
             .unwrap_or_else(|| "-".to_string());
         let _ = writeln!(out, "     BBO: {best_bid} x {best_ask}");
 

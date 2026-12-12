@@ -56,20 +56,20 @@ impl Default for CoreConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderSide {
     Buy,
     Sell,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimeInForce {
     GTC, // Good Till Cancelled
     IOC, // Immediate Or Cancel
     FOK, // Fill Or Kill
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SelfTradeAction {
     CancelBoth,
     CancelMaker,
@@ -78,7 +78,7 @@ pub enum SelfTradeAction {
     Skip,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CancelReason {
     UserRequest,
     IocExpired,
@@ -95,10 +95,11 @@ impl std::fmt::Display for CancelReason {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RejectReason {
     PostOnlyViolation,
     InvalidPrice,
+    InvalidTickSize,
     InvalidAmount,
     SymbolNotFound,
 }
@@ -108,6 +109,7 @@ impl std::fmt::Display for RejectReason {
         match self {
             RejectReason::PostOnlyViolation => write!(f, "PostOnlyViolation"),
             RejectReason::InvalidPrice => write!(f, "InvalidPrice"),
+            RejectReason::InvalidTickSize => write!(f, "InvalidTickSize"),
             RejectReason::InvalidAmount => write!(f, "InvalidAmount"),
             RejectReason::SymbolNotFound => write!(f, "SymbolNotFound"),
         }

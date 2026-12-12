@@ -102,6 +102,20 @@ impl<K: PriceKey> BookSide<K> {
     pub fn iter(&self) -> impl Iterator<Item = &BookOrder> {
         self.orders.values()
     }
+
+    pub fn best_level(&self) -> Option<(Price, Amount)> {
+        self.liquidity_index
+            .levels
+            .first_key_value()
+            .map(|(k, level)| (k.as_price(), level.total))
+    }
+
+    pub fn levels(&self) -> impl Iterator<Item = (Price, Amount)> + '_ {
+        self.liquidity_index
+            .levels
+            .iter()
+            .map(|(k, level)| (k.as_price(), level.total))
+    }
 }
 
 struct Level {

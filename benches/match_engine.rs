@@ -98,7 +98,10 @@ fn build_warm_book(
     users_count: usize,
     amount_units: u128,
 ) -> (MatchEngine, Vec<ClientOrderId>, u128) {
-    let mut engine = MatchEngine::new(EngineConfig { self_trade_action });
+    let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
+        self_trade_action,
+        ..EngineConfig::default()
+    });
     let mut active_cids = Vec::with_capacity(levels_per_side * orders_per_level * 2);
     let mut next_id = 1u128;
 
@@ -395,8 +398,9 @@ fn bench_stp_skip(c: &mut Criterion) {
             |b, &own_count| {
                 b.iter_batched(
                     || {
-                        let mut engine = MatchEngine::new(EngineConfig {
+                        let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
                             self_trade_action: SelfTradeAction::Skip,
+                            ..EngineConfig::default()
                         });
                         let mut next_id = 1u128;
 
@@ -508,8 +512,9 @@ fn bench_fok_liquidity(c: &mut Criterion) {
     group.bench_function("FOK hit on best level (early exit, 500 orders)", |b| {
         b.iter_batched(
             || {
-                let mut engine = MatchEngine::new(EngineConfig {
+                let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
                     self_trade_action: SelfTradeAction::Skip,
+                    ..EngineConfig::default()
                 });
                 let mut next_id = 1u128;
                 // Много ликвидности на лучшем уровне 100.01 и ещё 199 уровней сверху

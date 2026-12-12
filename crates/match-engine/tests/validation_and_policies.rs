@@ -1,6 +1,7 @@
 use match_engine::{
-    Amount, CancelReason, ClientOrderId, EngineConfig, EngineEvent, IncomingOrder, MatchEngine,
-    OrderSide, OrderType, Price, RejectReason, SelfTradeAction, TimeInForce,
+    Amount, CancelReason, ClientOrderId, EngineConfig, EngineConfigError, EngineEvent,
+    IncomingOrder, MAX_PRICE_SCALE, MatchEngine, OrderSide, OrderType, Price, RejectReason,
+    SelfTradeAction, TimeInForce,
 };
 use rust_decimal::Decimal;
 use uuid::Uuid;
@@ -225,8 +226,9 @@ fn accepts_max_scale_8_and_normalizes_trailing_zeros() {
 
 #[test]
 fn post_only_rules_on_both_sides_and_non_gtc_tifs() {
-    let mut engine = MatchEngine::new(EngineConfig {
+    let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
         self_trade_action: SelfTradeAction::Skip,
+        ..EngineConfig::default()
     });
 
     // PostOnly on Market (both sides) and IOC/FOK Limit -> PostOnlyViolation.
@@ -306,4 +308,85 @@ fn post_only_rules_on_both_sides_and_non_gtc_tifs() {
             ..
         }]
     ));
+}
+
+#[test]
+fn custom_price_scale_and_tick_size_validation_and_matching() {
+    let mut engine: MatchEngine = MatchEngine::new(
+        EngineConfig::default()
+            .with_price_scale(2)
+            .with_tick_size(price("0.25")),
+    );
+
+    // Too many decimals (> price_scale=2) -> InvalidPrice
+    let bad_scale = engine.process(limit(1, 1, OrderSide::Sell, 10, "100.255", TimeInForce::GTC, false));
+    assert!(matches!(
+        bad_scale.as_slice(),
+        [EngineEvent::OrderRejected {
+            reason: RejectReason::InvalidPrice,
+            ..
+        }]
+    ));
+
+    // Fits scale=2, but not multiple of tick_size=0.25 -> InvalidTickSize
+    let bad_tick = engine.process(limit(2, 1, OrderSide::Sell, 10, "100.10", TimeInForce::GTC, false));
+    assert!(matches!(
+        bad_tick.as_slice(),
+        [EngineEvent::OrderRejected {
+            reason: RejectReason::InvalidTickSize,
+            ..
+        }]
+    ));
+
+    // Zero price must still return InvalidPrice (not InvalidTickSize)
+    let zero_price = engine.process(limit(20, 1, OrderSide::Sell, 10, "0", TimeInForce::GTC, false));
+    assert!(matches!(
+        zero_price.as_slice(),
+        [EngineEvent::OrderRejected {
+            reason: RejectReason::InvalidPrice,
+            ..
+        }]
+    ));
+
+    // Valid tick_size multiple places and matches accurately
+    let placed = engine.process(limit(3, 1, OrderSide::Sell, 10, "100.25", TimeInForce::GTC, false));
+    assert!(matches!(
+        placed.as_slice(),
+        [EngineEvent::OrderPlaced { price: p, .. }] if *p == price("100.25")
+    ));
+
+    let matched = engine.process(limit(4, 2, OrderSide::Buy, 4, "100.50", TimeInForce::GTC, false));
+    assert!(matches!(
+        matched.as_slice(),
+        [EngineEvent::TradeExecuted(t)] if t.price == price("100.25") && t.amount == Amount(4)
+    ));
+
+    // Market order still bypasses price/tick checks
+    let mkt = engine.process(market(5, 2, OrderSide::Buy, 6));
+    assert!(matches!(
+        mkt.as_slice(),
+        [EngineEvent::TradeExecuted(t)] if t.price == price("100.25") && t.amount == Amount(6)
+    ));
+}
+
+#[test]
+fn rejects_invalid_engine_configs() {
+    let bad_scale: Result<MatchEngine, _> =
+        MatchEngine::try_new(EngineConfig::default().with_price_scale(MAX_PRICE_SCALE + 1));
+    assert!(matches!(
+        bad_scale,
+        Err(EngineConfigError::InvalidPriceScale(_))
+    ));
+
+    for bad_tick in ["0", "-0.01", "0.001"] {
+        let res: Result<MatchEngine, _> = MatchEngine::try_new(
+            EngineConfig::default()
+                .with_price_scale(2)
+                .with_tick_size(price(bad_tick)),
+        );
+        assert!(
+            matches!(res, Err(EngineConfigError::InvalidTickSize)),
+            "expected InvalidTickSize for {bad_tick}"
+        );
+    }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "bot"
+version = "0.1.0"
+edition.workspace = true
+readme.workspace = true
+
+[dependencies]
+clock = { workspace = true }
+exchange = { workspace = true }
+gateway = { workspace = true }
+match-engine = { workspace = true }
+rust_decimal = { workspace = true }
+uuid = { workspace = true }

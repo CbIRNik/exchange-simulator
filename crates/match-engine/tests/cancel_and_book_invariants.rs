@@ -534,8 +534,9 @@ fn events_signature(events: &[EngineEvent]) -> Vec<String> {
 
 #[test]
 fn differential_test_matches_reference_book_across_2500_random_ops() {
-    let mut engine = MatchEngine::new(EngineConfig {
+    let mut engine: MatchEngine = MatchEngine::new(EngineConfig {
         self_trade_action: SelfTradeAction::Skip,
+        ..EngineConfig::default()
     });
     let mut reference = NaiveBook::new();
     let mut active_cids: Vec<ClientOrderId> = Vec::new();
