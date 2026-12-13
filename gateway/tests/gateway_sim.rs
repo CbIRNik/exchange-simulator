@@ -469,3 +469,73 @@ fn snapshot_includes_depth_and_open_orders_and_supports_amend_cancel_all_with_ji
     assert!(o1.contains(&2));
     assert_eq!(*o1.last().unwrap(), 0);
 }
+
+#[test]
+fn shared_market_stream_delivers_to_all_bots_and_reclaims_consumed_events() {
+    struct ListenerBot {
+        market_events: Arc<Mutex<usize>>,
+        order_sent: bool,
+        send_order: bool,
+    }
+
+    impl SyncBot for ListenerBot {
+        fn on_tick(&mut self, input: &gateway::TickInput) -> Vec<BotCommand> {
+            let count = input
+                .events
+                .iter()
+                .filter(|e| matches!(e, gateway::BotEvent::Market(_)))
+                .count();
+            *self.market_events.lock().unwrap() += count;
+
+            if self.send_order && !self.order_sent && input.tick == 0 {
+                self.order_sent = true;
+                return vec![BotCommand::PlaceOrder {
+                    symbol: sym(),
+                    client_order_id: Uuid::from_u128(999),
+                    side: OrderSide::Sell,
+                    amount: Amount(UNIT),
+                    order_type: OrderType::Limit {
+                        post_only: false,
+                        price: px("100.00"),
+                        tif: TimeInForce::GTC,
+                    },
+                }];
+            }
+            Vec::new()
+        }
+    }
+
+    use std::sync::{Arc, Mutex};
+    let clock = SimClock::new(0);
+    let mut ex = build_exchange(clock.clone());
+    ex.deposit(Uuid::from_u128(1), btc(), Decimal::new(5, 0));
+
+    let mut gw = Gateway::new(ex, clock);
+    let mut counters = Vec::new();
+    for i in 1..=5u128 {
+        let cnt = Arc::new(Mutex::new(0usize));
+        counters.push(Arc::clone(&cnt));
+        gw.register_sync_bot(
+            BotAccountConfig::new(Uuid::from_u128(i), 100, 100 + (i as u64) * 100)
+                .with_subscriptions(vec![sym()]),
+            ListenerBot {
+                market_events: cnt,
+                order_sent: false,
+                send_order: i == 1,
+            },
+        );
+    }
+
+    gw.run_ticks(
+        5,
+        TickConfig {
+            tick_step_ns: 1_000,
+            max_tick_wall_time: Some(Duration::from_millis(50)),
+        },
+    );
+
+    for cnt in counters {
+        assert_eq!(*cnt.lock().unwrap(), 1);
+    }
+    assert_eq!(gw.market_stream_len(), 0);
+}

@@ -3,15 +3,19 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::contract::{ExchangeOutput, ExecutionReport, MarketEvent, Symbol};
+use crate::contract::{
+    ExchangeOutput, ExecutionReport, MarketEventsVec, ReportsVec, Symbol, serde_smallvec,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalRecord {
     pub seq: u64,
     pub ts_ns: u64,
     pub symbol: Symbol,
-    pub reports: Vec<ExecutionReport>,
-    pub market_events: Vec<MarketEvent>,
+    #[serde(with = "serde_smallvec")]
+    pub reports: ReportsVec,
+    #[serde(with = "serde_smallvec")]
+    pub market_events: MarketEventsVec,
 }
 
 #[derive(Debug, Default)]
@@ -53,8 +57,8 @@ impl Journal {
         seq: u64,
         ts_ns: u64,
         symbol: Symbol,
-        reports: Vec<ExecutionReport>,
-        market_events: Vec<MarketEvent>,
+        reports: ReportsVec,
+        market_events: MarketEventsVec,
     ) -> ExchangeOutput {
         if self.max_records != Some(0) {
             if let Some(max) = self.max_records {

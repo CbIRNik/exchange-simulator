@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{VecDeque, hash_map::Entry};
 
 use match_engine::{Amount, ClientOrderId, OrderSide, Price};
 use rustc_hash::FxHashMap;
@@ -199,21 +199,17 @@ impl Oms {
     }
 
     pub fn on_maker_fill(&mut self, maker_order_id: ClientOrderId, filled: Amount) -> OrderSide {
-        let order = self
-            .active_orders
-            .get_mut(&maker_order_id)
-            .expect("resting maker must exist in OMS active orders");
-        order.remaining_amount -= filled;
-        let side = order.side;
-        if order.remaining_amount.is_zero() {
-            let mut completed = self
-                .active_orders
-                .remove(&maker_order_id)
-                .expect("checked active order");
+        let Entry::Occupied(mut entry) = self.active_orders.entry(maker_order_id) else {
+            panic!("resting maker must exist in OMS active orders");
+        };
+        let side = entry.get().side;
+        entry.get_mut().remaining_amount -= filled;
+        if entry.get().remaining_amount.is_zero() {
+            let mut completed = entry.remove();
             completed.status = OrderStatus::Filled;
             self.archive_closed(completed);
         } else {
-            order.status = OrderStatus::PartiallyFilled;
+            entry.get_mut().status = OrderStatus::PartiallyFilled;
         }
         side
     }

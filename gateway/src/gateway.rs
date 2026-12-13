@@ -6,7 +6,8 @@ use std::{
 
 use clock::{Clock, SimClock};
 use exchange::{
-    AmendOrderCmd, CancelAllCmd, CancelOrderCmd, Exchange, ExchangeOutput, PlaceOrderCmd, Symbol,
+    AmendOrderCmd, CancelAllCmd, CancelOrderCmd, Exchange, ExchangeOutput, MarketEvent,
+    PlaceOrderCmd, Symbol,
 };
 use match_engine::{Bbo, OrderBookSnapshot};
 use rustc_hash::FxHashMap;
@@ -56,6 +57,7 @@ impl Ord for ScheduledTask {
 struct AccountEntry {
     config: BotAccountConfig,
     inbox: VecDeque<BotEvent>,
+    next_market_idx: u64,
     bot: Option<Box<dyn Bot>>,
 }
 
@@ -67,6 +69,8 @@ pub struct Gateway<X: Exchange, C: Clock = SimClock> {
     account_order: Vec<Uuid>,
     subscribers_by_symbol: FxHashMap<Symbol, Vec<Uuid>>,
     queue: BinaryHeap<Reverse<ScheduledTask>>,
+    market_stream: VecDeque<MarketEvent>,
+    market_stream_base: u64,
     next_seq: u64,
     current_tick: u64,
     base_ts_ns: Option<u64>,
@@ -75,6 +79,8 @@ pub struct Gateway<X: Exchange, C: Clock = SimClock> {
     tick_depth_cache: FxHashMap<(Symbol, usize), OrderBookSnapshot>,
     active_bots_buf: Vec<(Uuid, ThinkPolicy)>,
     tick_commands_buf: Vec<(Uuid, BotCommand)>,
+    scratch_events: Vec<BotEvent>,
+    scratch_snapshot: BotSnapshot,
 }
 
 const DEFAULT_JITTER_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -89,6 +95,8 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
             account_order: Vec::new(),
             subscribers_by_symbol: FxHashMap::default(),
             queue: BinaryHeap::new(),
+            market_stream: VecDeque::new(),
+            market_stream_base: 0,
             next_seq: 0,
             current_tick: 0,
             base_ts_ns: None,
@@ -97,6 +105,8 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
             tick_depth_cache: FxHashMap::default(),
             active_bots_buf: Vec::new(),
             tick_commands_buf: Vec::new(),
+            scratch_events: Vec::new(),
+            scratch_snapshot: BotSnapshot::default(),
         }
     }
 
@@ -163,11 +173,13 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
                 list.push(user_id);
             }
         }
+        let stream_tail = self.market_stream_base + self.market_stream.len() as u64;
         self.accounts.insert(
             user_id,
             AccountEntry {
                 config,
                 inbox: VecDeque::new(),
+                next_market_idx: stream_tail,
                 bot,
             },
         );
@@ -192,10 +204,15 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
     }
 
     pub fn poll_events(&mut self, user_id: Uuid) -> Vec<BotEvent> {
-        self.accounts
-            .get_mut(&user_id)
-            .map(|acc| acc.inbox.drain(..).collect())
-            .unwrap_or_default()
+        let up_to_ns = self.clock.now_ns();
+        let mut out = Vec::new();
+        self.collect_ready_events(user_id, up_to_ns, &mut out);
+        self.gc_market_stream();
+        out
+    }
+
+    pub fn market_stream_len(&self) -> usize {
+        self.market_stream.len()
     }
 
     pub fn pending_tasks(&self) -> usize {
@@ -297,32 +314,96 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
             let Some(subscribers) = self.subscribers_by_symbol.get(&market_ev.symbol) else {
                 continue;
             };
-            let Some((&last_uid, rest)) = subscribers.split_last() else {
+            if subscribers.is_empty() {
                 continue;
-            };
-            for &uid in rest {
-                Self::route_event_split(
-                    self.delays_enabled,
-                    &mut self.accounts,
-                    &mut self.queue,
-                    &mut self.next_seq,
-                    &mut self.jitter_state,
-                    uid,
-                    BotEvent::Market(market_ev.clone()),
-                    now,
-                );
             }
-            Self::route_event_split(
-                self.delays_enabled,
-                &mut self.accounts,
-                &mut self.queue,
-                &mut self.next_seq,
-                &mut self.jitter_state,
-                last_uid,
-                BotEvent::Market(market_ev),
-                now,
-            );
+
+            let mut any_cursor_consumer = false;
+            for &uid in subscribers {
+                let uses_jitter = self.delays_enabled
+                    && self
+                        .accounts
+                        .get(&uid)
+                        .is_some_and(|a| a.config.rx_jitter_ns > 0);
+                if uses_jitter {
+                    Self::route_event_split(
+                        self.delays_enabled,
+                        &mut self.accounts,
+                        &mut self.queue,
+                        &mut self.next_seq,
+                        &mut self.jitter_state,
+                        uid,
+                        BotEvent::Market(market_ev.clone()),
+                        now,
+                    );
+                } else {
+                    any_cursor_consumer = true;
+                }
+            }
+
+            if any_cursor_consumer {
+                self.market_stream.push_back(market_ev);
+            }
         }
+    }
+
+    fn collect_ready_events(&mut self, user_id: Uuid, up_to_ns: u64, out: &mut Vec<BotEvent>) {
+        let Some(acc) = self.accounts.get_mut(&user_id) else {
+            return;
+        };
+
+        for ev in acc.inbox.drain(..) {
+            out.push(ev);
+        }
+        let had_inbox = !out.is_empty();
+
+        if !self.delays_enabled || acc.config.rx_jitter_ns == 0 {
+            let rx_lat = if self.delays_enabled {
+                acc.config.rx_latency_ns
+            } else {
+                0
+            };
+            let offset = acc.next_market_idx.saturating_sub(self.market_stream_base) as usize;
+            let mut consumed = 0usize;
+            for ev in self.market_stream.iter().skip(offset) {
+                if self.delays_enabled && ev.ts_ns.saturating_add(rx_lat) > up_to_ns {
+                    break;
+                }
+                consumed += 1;
+                if acc.config.subscriptions.contains(&ev.symbol) {
+                    out.push(BotEvent::Market(ev.clone()));
+                }
+            }
+            acc.next_market_idx += consumed as u64;
+            if had_inbox && out.len() > 1 {
+                out.sort_by_key(|ev| match ev {
+                    BotEvent::Execution(r) => (r.ts_ns, r.seq, 0u8),
+                    BotEvent::Market(m) => (m.ts_ns, m.seq, 1u8),
+                });
+            }
+        } else {
+            acc.next_market_idx = self.market_stream_base + self.market_stream.len() as u64;
+        }
+    }
+
+    fn gc_market_stream(&mut self) {
+        if self.market_stream.is_empty() {
+            return;
+        }
+        let tail = self.market_stream_base + self.market_stream.len() as u64;
+        let mut min_idx = tail;
+        for acc in self.accounts.values() {
+            let uses_stream = !acc.config.subscriptions.is_empty()
+                && (!self.delays_enabled || acc.config.rx_jitter_ns == 0);
+            if uses_stream && acc.next_market_idx < min_idx {
+                min_idx = acc.next_market_idx;
+            }
+        }
+        let drop_count = min_idx.saturating_sub(self.market_stream_base) as usize;
+        for _ in 0..drop_count {
+            self.market_stream.pop_front();
+        }
+        self.market_stream_base += drop_count as u64;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -358,13 +439,29 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
         }
     }
 
-    fn build_tick_input(&mut self, user_id: Uuid, tick: u64, ts_ns: u64, tick_step_ns: u64) -> Option<TickInput> {
-        let acc = self.accounts.get_mut(&user_id)?;
-        let events: Vec<BotEvent> = acc.inbox.drain(..).collect();
+    fn take_tick_input(
+        &mut self,
+        user_id: Uuid,
+        tick: u64,
+        ts_ns: u64,
+        tick_step_ns: u64,
+    ) -> Option<TickInput> {
+        if !self.accounts.contains_key(&user_id) {
+            return None;
+        }
 
+        let mut events = std::mem::take(&mut self.scratch_events);
+        events.clear();
+        self.collect_ready_events(user_id, ts_ns, &mut events);
+
+        let acc = self.accounts.get(&user_id)?;
         let snapshot = if acc.config.include_snapshot {
-            let mut bbo = FxHashMap::default();
-            let mut depth = FxHashMap::default();
+            let mut snap = std::mem::take(&mut self.scratch_snapshot);
+            snap.bbo.clear();
+            snap.balances.clear();
+            snap.depth.clear();
+            snap.open_orders.clear();
+
             for sym in &acc.config.subscriptions {
                 let cached_bbo = if let Some(&level) = self.tick_bbo_cache.get(sym) {
                     Some(level)
@@ -375,36 +472,28 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
                     None
                 };
                 if let Some(level) = cached_bbo {
-                    bbo.insert(sym.clone(), level);
+                    snap.bbo.insert(sym.clone(), level);
                 }
 
                 if let Some(limit) = acc.config.snapshot_depth_limit {
                     let key = (sym.clone(), limit);
                     if let Some(cached) = self.tick_depth_cache.get(&key) {
-                        depth.insert(sym.clone(), cached.clone());
+                        snap.depth.insert(sym.clone(), cached.clone());
                     } else if let Some(book_depth) = self.exchange.depth(sym, limit) {
                         self.tick_depth_cache.insert(key, book_depth.clone());
-                        depth.insert(sym.clone(), book_depth);
+                        snap.depth.insert(sym.clone(), book_depth);
                     }
                 }
             }
-            let mut balances = FxHashMap::default();
             for asset in &acc.config.snapshot_assets {
                 if let Some(bal) = self.exchange.balance(user_id, asset) {
-                    balances.insert(asset.clone(), bal);
+                    snap.balances.insert(asset.clone(), bal);
                 }
             }
-            let open_orders = if acc.config.include_open_orders {
-                self.exchange.open_orders(user_id, None)
-            } else {
-                Vec::new()
-            };
-            Some(BotSnapshot {
-                bbo,
-                balances,
-                depth,
-                open_orders,
-            })
+            if acc.config.include_open_orders {
+                snap.open_orders = self.exchange.open_orders(user_id, None);
+            }
+            Some(snap)
         } else {
             None
         };
@@ -416,6 +505,18 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
             events,
             snapshot,
         })
+    }
+
+    fn recycle_tick_input(&mut self, mut input: TickInput) {
+        input.events.clear();
+        self.scratch_events = input.events;
+        if let Some(mut snap) = input.snapshot {
+            snap.bbo.clear();
+            snap.balances.clear();
+            snap.depth.clear();
+            snap.open_orders.clear();
+            self.scratch_snapshot = snap;
+        }
     }
 }
 
@@ -482,14 +583,17 @@ impl<X: Exchange> Gateway<X, SimClock> {
             if !has_bot {
                 continue;
             }
-            if let Some(input) = self.build_tick_input(user_id, tick, ts_ns, tick_cfg.tick_step_ns)
-                && let Some(acc) = self.accounts.get_mut(&user_id)
-                && let Some(bot) = acc.bot.as_mut()
-            {
-                bot.push_tick(&input);
-                self.active_bots_buf.push((user_id, acc.config.think_policy));
+            if let Some(input) = self.take_tick_input(user_id, tick, ts_ns, tick_cfg.tick_step_ns) {
+                if let Some(acc) = self.accounts.get_mut(&user_id)
+                    && let Some(bot) = acc.bot.as_mut()
+                {
+                    bot.push_tick(&input);
+                    self.active_bots_buf.push((user_id, acc.config.think_policy));
+                }
+                self.recycle_tick_input(input);
             }
         }
+        self.gc_market_stream();
 
         // Phase 2: Fan-in decisions bounded by global tick wall-time cap and per-bot think budget
         let tick_deadline = tick_cfg.max_tick_wall_time.map(|d| Instant::now() + d);

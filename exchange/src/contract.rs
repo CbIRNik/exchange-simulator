@@ -6,9 +6,42 @@ use match_engine::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use smallvec::SmallVec;
 use uuid::Uuid;
 
 use crate::oms::TrackedOrder;
+
+pub type ReportsVec = SmallVec<[ExecutionReport; 4]>;
+pub type MarketEventsVec = SmallVec<[MarketEvent; 2]>;
+
+pub(crate) mod serde_smallvec {
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use smallvec::{Array, SmallVec};
+
+    pub fn serialize<A, S>(vec: &SmallVec<A>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        A: Array,
+        A::Item: Serialize,
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(vec.len()))?;
+        for item in vec {
+            seq.serialize_element(item)?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, A, D>(deserializer: D) -> Result<SmallVec<A>, D::Error>
+    where
+        A: Array,
+        A::Item: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        let v = Vec::<A::Item>::deserialize(deserializer)?;
+        Ok(SmallVec::from_vec(v))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Asset(pub Arc<str>);
@@ -230,8 +263,10 @@ pub struct MarketEvent {
 pub struct ExchangeOutput {
     pub seq: u64,
     pub ts_ns: u64,
-    pub reports: Vec<ExecutionReport>,
-    pub market_events: Vec<MarketEvent>,
+    #[serde(with = "serde_smallvec")]
+    pub reports: ReportsVec,
+    #[serde(with = "serde_smallvec")]
+    pub market_events: MarketEventsVec,
 }
 
 /// Core contract implemented by an exchange and consumed by `Gateway`.

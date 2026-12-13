@@ -11,8 +11,8 @@ pub use crate::{
     analytics::{BotMetrics, Candle, ExchangeAnalytics, MarketStats},
     contract::{
         AmendOrderCmd, Asset, Balance, CancelAllCmd, CancelOrderCmd, Exchange, ExchangeOutput,
-        ExchangeRejectReason, ExecEvent, ExecutionReport, MarketEvent, MarketPayload, OrderRole,
-        PlaceOrderCmd, Symbol,
+        ExchangeRejectReason, ExecEvent, ExecutionReport, MarketEvent, MarketEventsVec,
+        MarketPayload, OrderRole, PlaceOrderCmd, ReportsVec, Symbol,
     },
     exchange::SpotExchange,
     journal::{Journal, JournalRecord},

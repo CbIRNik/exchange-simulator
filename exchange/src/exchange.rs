@@ -7,6 +7,7 @@ use match_engine::{
 };
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
+use smallvec::smallvec;
 use uuid::Uuid;
 
 use crate::{
@@ -14,17 +15,23 @@ use crate::{
     analytics::ExchangeAnalytics,
     contract::{
         AmendOrderCmd, Asset, Balance, CancelAllCmd, CancelOrderCmd, Exchange, ExchangeOutput,
-        ExchangeRejectReason, ExecEvent, ExecutionReport, MarketEvent, MarketPayload, OrderRole,
-        PlaceOrderCmd, Symbol,
+        ExchangeRejectReason, ExecEvent, ExecutionReport, MarketEvent, MarketEventsVec,
+        MarketPayload, OrderRole, PlaceOrderCmd, ReportsVec, Symbol,
     },
     journal::Journal,
     market::{Market, MarketSpec},
     oms::{Oms, OrderStatus, TrackedOrder},
 };
 
+struct MarketEntry<E: Engine> {
+    market: Market<E>,
+    base_idx: usize,
+    quote_idx: usize,
+}
+
 pub struct SpotExchange<C: Clock = SystemClock, E: Engine = MatchEngine> {
     clock: C,
-    markets: FxHashMap<Symbol, Market<E>>,
+    markets: FxHashMap<Symbol, MarketEntry<E>>,
     oms: Oms,
     accounts: Accounts,
     journal: Journal,
@@ -56,7 +63,16 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
     }
 
     pub fn add_market(&mut self, market: Market<E>) {
-        self.markets.insert(market.spec.symbol.clone(), market);
+        let base_idx = self.accounts.ensure_asset_idx(&market.spec.base_asset);
+        let quote_idx = self.accounts.ensure_asset_idx(&market.spec.quote_asset);
+        self.markets.insert(
+            market.spec.symbol.clone(),
+            MarketEntry {
+                market,
+                base_idx,
+                quote_idx,
+            },
+        );
     }
 
     pub fn deposit(&mut self, user_id: Uuid, asset: impl Into<Asset>, amount: Decimal) {
@@ -91,7 +107,8 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
     pub fn spot_mark_prices(&self, quote_asset: &Asset) -> FxHashMap<Asset, Decimal> {
         let mut prices = FxHashMap::default();
         prices.insert(quote_asset.clone(), Decimal::ONE);
-        for market in self.markets.values() {
+        for entry in self.markets.values() {
+            let market = &entry.market;
             if market.spec.quote_asset != *quote_asset {
                 continue;
             }
@@ -118,7 +135,7 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
         let scales: FxHashMap<Symbol, u32> = self
             .markets
             .iter()
-            .map(|(sym, m)| (sym.clone(), m.spec.amount_scale))
+            .map(|(sym, entry)| (sym.clone(), entry.market.spec.amount_scale))
             .collect();
         analytics.consume_journal(&self.journal, &scales);
     }
@@ -141,8 +158,13 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
                 reason,
             },
         };
-        self.journal
-            .append(seq, ts_ns, cmd.symbol.clone(), vec![report], Vec::new())
+        self.journal.append(
+            seq,
+            ts_ns,
+            cmd.symbol.clone(),
+            smallvec![report],
+            MarketEventsVec::new(),
+        )
     }
 
     fn reject_cancel(
@@ -180,8 +202,13 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
                 reason,
             },
         };
-        self.journal
-            .append(seq, ts_ns, symbol.clone(), vec![report], Vec::new())
+        self.journal.append(
+            seq,
+            ts_ns,
+            symbol.clone(),
+            smallvec![report],
+            MarketEventsVec::new(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -193,10 +220,12 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
         taker_side: OrderSide,
         trade: &Trade,
         spec: &MarketSpec,
+        base_idx: usize,
+        quote_idx: usize,
         seq: u64,
         ts_ns: u64,
-        reports: &mut Vec<ExecutionReport>,
-        market_events: &mut Vec<MarketEvent>,
+        reports: &mut ReportsVec,
+        market_events: &mut MarketEventsVec,
     ) {
         let maker_side = oms.on_maker_fill(trade.maker_order_id, trade.amount);
         let (buyer_order_id, seller_order_id, buyer_role, seller_role) = match taker_side {
@@ -214,7 +243,7 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
             ),
         };
 
-        let (buyer_fee, seller_fee) = accounts.settle_trade(
+        let (buyer_fee, seller_fee) = accounts.settle_trade_indexed(
             trade.buyer_id,
             trade.seller_id,
             buyer_order_id,
@@ -223,7 +252,9 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
             seller_role,
             trade.price.0,
             trade.amount,
-            spec,
+            spec.amount_scale,
+            base_idx,
+            quote_idx,
         );
 
         let (maker_id, maker_fee, maker_fee_asset, taker_fee, taker_fee_asset) = match taker_side {
@@ -295,9 +326,12 @@ impl<C: Clock> SpotExchange<C, MatchEngine> {
 
 impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
     fn place_order(&mut self, cmd: PlaceOrderCmd) -> ExchangeOutput {
-        let Some(market) = self.markets.get_mut(&cmd.symbol) else {
+        let Some(entry) = self.markets.get_mut(&cmd.symbol) else {
             return self.reject_place(&cmd, ExchangeRejectReason::SymbolNotFound);
         };
+        let base_idx = entry.base_idx;
+        let quote_idx = entry.quote_idx;
+        let market = &mut entry.market;
         let spec = &market.spec;
 
         if let Err(reason) = self.oms.pre_check_new_order(&cmd, spec) {
@@ -321,13 +355,15 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             Decimal::ZERO
         };
 
-        if let Err(reason) = self.accounts.reserve_for_order(
+        if let Err(reason) = self.accounts.reserve_for_order_indexed(
             cmd.user_id,
             cmd.client_order_id,
             cmd.side,
             cmd.amount,
             &cmd.order_type,
-            spec,
+            spec.amount_scale,
+            base_idx,
+            quote_idx,
             est_market_buy,
         ) {
             return self.reject_place(&cmd, reason);
@@ -345,8 +381,8 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
 
         let ts_ns = self.clock.now_ns();
         let seq = self.journal.alloc_seq();
-        let mut reports = Vec::with_capacity(engine_events.len() * 2);
-        let mut market_events = Vec::with_capacity(engine_events.len() + 1);
+        let mut reports = ReportsVec::new();
+        let mut market_events = MarketEventsVec::new();
 
         let mut taker_placed = false;
         let mut taker_rejected = false;
@@ -381,6 +417,8 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
                         cmd.side,
                         &trade,
                         spec,
+                        base_idx,
+                        quote_idx,
                         seq,
                         ts_ns,
                         &mut reports,
@@ -458,7 +496,7 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
     }
 
     fn cancel_order(&mut self, cmd: CancelOrderCmd) -> ExchangeOutput {
-        let Some(market) = self.markets.get_mut(&cmd.symbol) else {
+        let Some(entry) = self.markets.get_mut(&cmd.symbol) else {
             return self.reject_cancel(&cmd, ExchangeRejectReason::SymbolNotFound);
         };
 
@@ -466,7 +504,7 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             return self.reject_cancel(&cmd, reason);
         }
 
-        let engine_event = market.engine.cancel_order(cmd.client_order_id);
+        let engine_event = entry.market.engine.cancel_order(cmd.client_order_id);
 
         let Some(EngineEvent::OrderCancelled {
             order_id,
@@ -493,23 +531,25 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
                 reason,
             },
         };
-        let mut market_events = Vec::with_capacity(1);
-        let bbo = market.engine.bbo();
-        market_events.push(MarketEvent {
+        let bbo = entry.market.engine.bbo();
+        let market_events = smallvec![MarketEvent {
             seq,
             ts_ns,
             symbol: cmd.symbol.clone(),
             payload: MarketPayload::Bbo(bbo),
-        });
+        }];
 
         self.journal
-            .append(seq, ts_ns, cmd.symbol, vec![report], market_events)
+            .append(seq, ts_ns, cmd.symbol, smallvec![report], market_events)
     }
 
     fn amend_order(&mut self, cmd: AmendOrderCmd) -> ExchangeOutput {
-        let Some(market) = self.markets.get_mut(&cmd.symbol) else {
+        let Some(entry) = self.markets.get_mut(&cmd.symbol) else {
             return self.reject_amend(&cmd, ExchangeRejectReason::SymbolNotFound);
         };
+        let base_idx = entry.base_idx;
+        let quote_idx = entry.quote_idx;
+        let market = &mut entry.market;
         let spec = &market.spec;
 
         let tracked = match self.oms.pre_check_amend(&cmd, spec) {
@@ -542,8 +582,8 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
 
         let ts_ns = self.clock.now_ns();
         let seq = self.journal.alloc_seq();
-        let mut reports = Vec::with_capacity(engine_events.len() * 2);
-        let mut market_events = Vec::with_capacity(engine_events.len() + 1);
+        let mut reports = ReportsVec::new();
+        let mut market_events = MarketEventsVec::new();
 
         let mut amended = false;
         let mut placed = false;
@@ -602,6 +642,8 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
                         tracked.side,
                         &trade,
                         spec,
+                        base_idx,
+                        quote_idx,
                         seq,
                         ts_ns,
                         &mut reports,
@@ -679,8 +721,8 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             return ExchangeOutput {
                 seq: self.journal.total_emitted(),
                 ts_ns: self.clock.now_ns(),
-                reports: Vec::new(),
-                market_events: Vec::new(),
+                reports: ReportsVec::new(),
+                market_events: MarketEventsVec::new(),
             };
         }
 
@@ -690,22 +732,22 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             return ExchangeOutput {
                 seq: self.journal.total_emitted(),
                 ts_ns,
-                reports: Vec::new(),
-                market_events: Vec::new(),
+                reports: ReportsVec::new(),
+                market_events: MarketEventsVec::new(),
             };
         }
 
-        let mut by_symbol: FxHashMap<Symbol, Vec<ExecutionReport>> = FxHashMap::default();
+        let mut by_symbol: FxHashMap<Symbol, ReportsVec> = FxHashMap::default();
         let mut symbol_order: Vec<Symbol> = Vec::new();
         for tracked in open {
-            let Some(market) = self.markets.get_mut(&tracked.symbol) else {
+            let Some(entry) = self.markets.get_mut(&tracked.symbol) else {
                 continue;
             };
             let Some(EngineEvent::OrderCancelled {
                 order_id,
                 remaining_amount,
                 reason,
-            }) = market.engine.cancel_order(tracked.client_order_id)
+            }) = entry.market.engine.cancel_order(tracked.client_order_id)
             else {
                 continue;
             };
@@ -713,11 +755,11 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             self.accounts.release_reservation(order_id);
             self.oms.mark_cancelled(order_id);
 
-            let entry = by_symbol.entry(tracked.symbol.clone()).or_insert_with(|| {
+            let list = by_symbol.entry(tracked.symbol.clone()).or_insert_with(|| {
                 symbol_order.push(tracked.symbol.clone());
-                Vec::new()
+                ReportsVec::new()
             });
-            entry.push(ExecutionReport {
+            list.push(ExecutionReport {
                 seq: 0,
                 ts_ns,
                 user_id: cmd.user_id,
@@ -731,8 +773,8 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
         }
 
         let mut seq = self.journal.total_emitted();
-        let mut all_reports = Vec::new();
-        let mut all_market_events = Vec::new();
+        let mut all_reports = ReportsVec::new();
+        let mut all_market_events = MarketEventsVec::new();
         for sym in symbol_order {
             let Some(mut sym_reports) = by_symbol.remove(&sym) else {
                 continue;
@@ -741,7 +783,7 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             for rep in &mut sym_reports {
                 rep.seq = seq;
             }
-            let mut sym_market_events = Vec::new();
+            let mut sym_market_events = MarketEventsVec::new();
             if let Some(bbo) = self.bbo(&sym) {
                 sym_market_events.push(MarketEvent {
                     seq,
@@ -766,11 +808,13 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
     }
 
     fn bbo(&self, symbol: &Symbol) -> Option<Bbo> {
-        self.markets.get(symbol).map(|m| m.engine.bbo())
+        self.markets.get(symbol).map(|e| e.market.engine.bbo())
     }
 
     fn depth(&self, symbol: &Symbol, limit: usize) -> Option<OrderBookSnapshot> {
-        self.markets.get(symbol).map(|m| m.engine.depth(limit))
+        self.markets
+            .get(symbol)
+            .map(|e| e.market.engine.depth(limit))
     }
 
     fn balance(&self, user_id: Uuid, asset: &Asset) -> Option<Balance> {
