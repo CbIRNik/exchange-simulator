@@ -59,6 +59,3 @@ match-engine = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
 
-[patch."https://github.com/CbIRNik/match-engine.git"]
-match-engine = { path = "/Users/ivanlylin/projects/match-engine" }
-

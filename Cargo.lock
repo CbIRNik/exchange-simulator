@@ -226,6 +226,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "match-engine"
 version = "0.1.0"
+source = "git+https://github.com/CbIRNik/match-engine.git#08e53922740458958b47f7d35ff343698501a9eb"
 dependencies = [
  "anyhow",
  "rust_decimal",
