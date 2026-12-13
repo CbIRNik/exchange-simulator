@@ -19,7 +19,7 @@ SYMBOL = "BTC/USDT"
 ONE_QUARTER_BTC = 250_000  # amount_scale = 6 => 0.25 BTC
 
 
-def make_limit_buy(ask_price: str, amount: int) -> dict:
+def make_limit_buy(ask_price: int, amount: int) -> dict:
     return {
         "PlaceOrder": {
             "symbol": SYMBOL,

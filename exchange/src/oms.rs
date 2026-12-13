@@ -5,9 +5,8 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{
-    contract::{AmendOrderCmd, CancelOrderCmd, ExchangeRejectReason, PlaceOrderCmd, Symbol},
-    market::MarketSpec,
+use crate::contract::{
+    AmendOrderCmd, CancelOrderCmd, ExchangeRejectReason, PlaceOrderCmd, Symbol,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,19 +109,12 @@ impl Oms {
         }
     }
 
-    pub fn pre_check_new_order(
-        &self,
-        cmd: &PlaceOrderCmd,
-        spec: &MarketSpec,
-    ) -> Result<(), ExchangeRejectReason> {
+    pub fn pre_check_new_order(&self, cmd: &PlaceOrderCmd) -> Result<(), ExchangeRejectReason> {
         if self.active_orders.contains_key(&cmd.client_order_id)
             || (!self.closed_orders.is_empty()
                 && self.closed_orders.contains_key(&cmd.client_order_id))
         {
             return Err(ExchangeRejectReason::DuplicateClientOrderId);
-        }
-        if spec.lot_size > 1 && !cmd.amount.raw().is_multiple_of(spec.lot_size) {
-            return Err(ExchangeRejectReason::InvalidLotSize);
         }
         Ok(())
     }
@@ -254,11 +246,7 @@ impl Oms {
         }
     }
 
-    pub fn pre_check_amend(
-        &self,
-        cmd: &AmendOrderCmd,
-        spec: &MarketSpec,
-    ) -> Result<&TrackedOrder, ExchangeRejectReason> {
+    pub fn pre_check_amend(&self, cmd: &AmendOrderCmd) -> Result<&TrackedOrder, ExchangeRejectReason> {
         let order = self
             .get(cmd.client_order_id)
             .ok_or(ExchangeRejectReason::OrderNotFound)?;
@@ -270,12 +258,6 @@ impl Oms {
         }
         if !order.status.is_active() {
             return Err(ExchangeRejectReason::OrderAlreadyClosed);
-        }
-        if let Some(new_amount) = cmd.new_amount
-            && spec.lot_size > 1
-            && !new_amount.raw().is_multiple_of(spec.lot_size)
-        {
-            return Err(ExchangeRejectReason::InvalidLotSize);
         }
         Ok(order)
     }

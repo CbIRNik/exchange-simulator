@@ -17,7 +17,7 @@ const US: u64 = 1_000;
 
 fn btc_price(cents: i64) -> Price {
     let snapped = (cents / 50) * 50;
-    Price(Decimal::new(snapped, 2))
+    Price(snapped as u128)
 }
 
 fn fair_price_cents(ts_ns: u64) -> i64 {
@@ -293,8 +293,8 @@ fn main() {
     let mut spec = MarketSpec::new(symbol.clone(), btc.clone(), usdt.clone());
     spec.price_scale = 2;
     spec.amount_scale = 6;
-    spec.tick_size = Some(Price(Decimal::new(50, 2)));
-    spec.lot_size = 1_000;
+    spec.tick_size = Some(Price(50));
+    spec.lot_size = Some(Amount(1_000));
     spec.self_trade_action = SelfTradeAction::Skip;
     exchange.add_spot_market(spec).unwrap();
 

@@ -1,4 +1,4 @@
-use match_engine::{DEFAULT_PRICE_SCALE, Engine, EngineConfig, MatchEngine, Price, SelfTradeAction};
+use match_engine::{Amount, Engine, EngineConfig, MatchEngine, Price, SelfTradeAction};
 
 use crate::contract::{Asset, Symbol};
 
@@ -10,8 +10,7 @@ pub struct MarketSpec {
     pub price_scale: u32,
     pub amount_scale: u32,
     pub tick_size: Option<Price>,
-    /// Minimum order quantity step in raw `Amount` units (`0` or `1` disables step restriction).
-    pub lot_size: u128,
+    pub lot_size: Option<Amount>,
     pub self_trade_action: SelfTradeAction,
 }
 
@@ -21,10 +20,10 @@ impl MarketSpec {
             symbol: symbol.into(),
             base_asset: base.into(),
             quote_asset: quote.into(),
-            price_scale: DEFAULT_PRICE_SCALE,
+            price_scale: 8,
             amount_scale: 6,
             tick_size: None,
-            lot_size: 1,
+            lot_size: None,
             self_trade_action: SelfTradeAction::Skip,
         }
     }
@@ -32,8 +31,8 @@ impl MarketSpec {
     pub fn engine_config(&self) -> EngineConfig {
         EngineConfig {
             self_trade_action: self.self_trade_action,
-            price_scale: self.price_scale,
             tick_size: self.tick_size,
+            lot_size: self.lot_size,
         }
     }
 }

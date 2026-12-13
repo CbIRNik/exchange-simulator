@@ -33,7 +33,10 @@ fn user(id: u128) -> Uuid {
 }
 
 fn px(s: &str) -> Price {
-    Price(s.parse::<Decimal>().unwrap())
+    let val = (s.parse::<Decimal>().unwrap() * Decimal::from(100))
+        .round()
+        .mantissa();
+    Price(u128::try_from(val).unwrap())
 }
 
 fn dec(s: &str) -> Decimal {
@@ -47,7 +50,7 @@ fn setup_exchange(fee: FeeSchedule) -> (SpotExchange<SimClock>, SimClock) {
     spec.price_scale = 2;
     spec.amount_scale = 6;
     spec.tick_size = Some(px("0.50"));
-    spec.lot_size = 100_000; // 0.1 BTC step
+    spec.lot_size = Some(Amount(100_000)); // 0.1 BTC step
     spec.self_trade_action = SelfTradeAction::Skip;
     ex.add_spot_market(spec).unwrap();
     (ex, clock)
@@ -75,7 +78,7 @@ fn oms_enforces_idempotency_lot_size_and_cancel_permissions() {
     assert!(matches!(
         bad_lot.reports[0].event,
         ExecEvent::Rejected {
-            reason: ExchangeRejectReason::InvalidLotSize,
+            reason: ExchangeRejectReason::Engine(match_engine::RejectReason::InvalidLotSize),
             ..
         }
     ));
@@ -395,8 +398,8 @@ fn random_1000_ops_preserve_exact_balance_conservation_and_zero_locked_after_dra
             };
             let lots = ((next_u64() >> 16) % 10) + 1;
             let amt = Amount(lots as u128 * 100_000);
-            let ticks = 190 + ((next_u64() >> 16) % 20) as i64; // 95.00 .. 104.50
-            let price = Price(Decimal::new(ticks * 50, 2));
+            let ticks = 190 + ((next_u64() >> 16) % 20) as u128; // 95.00 .. 104.50
+            let price = Price(ticks * 50);
 
             let order_type = if roll < 40 {
                 OrderType::Market
@@ -474,7 +477,7 @@ fn live_limits_rotate_journal_and_oms_and_accounts_compute_valuation() {
     let mut spec = MarketSpec::new(sym(), btc(), usdt());
     spec.price_scale = 2;
     spec.amount_scale = 6;
-    spec.lot_size = 100_000;
+    spec.lot_size = Some(Amount(100_000));
     ex.add_spot_market(spec).unwrap();
 
     ex.deposit(user(1), usdt(), dec("10000"));

@@ -1,6 +1,6 @@
 use std::cmp::min;
 
-use match_engine::{Amount, ClientOrderId, OrderSide, OrderType};
+use match_engine::{Amount, ClientOrderId, FixedPoint, OrderSide, OrderType, Price, RejectReason};
 use rust_decimal::{Decimal, RoundingStrategy};
 use rustc_hash::FxHashMap;
 use uuid::Uuid;
@@ -157,7 +157,10 @@ impl Accounts {
     }
 
     pub fn deposit(&mut self, user_id: Uuid, asset: impl Into<Asset>, amount: Decimal) {
-        assert!(amount >= Decimal::ZERO, "deposit amount must be non-negative");
+        assert!(
+            amount >= Decimal::ZERO,
+            "deposit amount must be non-negative"
+        );
         let asset = asset.into();
         let amount_18 = decimal_to_i128(amount).expect("deposit amount fits fixed-point i128");
         let user_idx = self.ensure_user_idx(user_id);
@@ -183,22 +186,30 @@ impl Accounts {
         let Some(&user_idx) = self.user_indices.get(&user_id) else {
             return Vec::new();
         };
-        let mut out: Vec<(Asset, Balance)> = self.assets
+        let mut out: Vec<(Asset, Balance)> = self
+            .assets
             .iter()
             .enumerate()
-            .map(|(asset_idx, asset)| (asset.clone(), self.balances[user_idx][asset_idx].to_balance()))
+            .map(|(asset_idx, asset)| {
+                (
+                    asset.clone(),
+                    self.balances[user_idx][asset_idx].to_balance(),
+                )
+            })
             .collect();
         out.sort_by(|a, b| a.0.0.cmp(&b.0.0));
         out
     }
 
     pub fn all_balances(&self) -> impl Iterator<Item = (Uuid, &Asset, Balance)> {
-        self.users.iter().enumerate().flat_map(move |(u_idx, &uid)| {
-            self.assets
-                .iter()
-                .enumerate()
-                .map(move |(a_idx, asset)| (uid, asset, self.balances[u_idx][a_idx].to_balance()))
-        })
+        self.users
+            .iter()
+            .enumerate()
+            .flat_map(move |(u_idx, &uid)| {
+                self.assets.iter().enumerate().map(move |(a_idx, asset)| {
+                    (uid, asset, self.balances[u_idx][a_idx].to_balance())
+                })
+            })
     }
 
     pub fn deposited_total(&self, user_id: Uuid, asset: &Asset) -> Decimal {
@@ -285,6 +296,7 @@ impl Accounts {
             side,
             amount,
             order_type,
+            spec.price_scale,
             spec.amount_scale,
             base_idx,
             quote_idx,
@@ -300,6 +312,7 @@ impl Accounts {
         side: OrderSide,
         amount: Amount,
         order_type: &OrderType,
+        price_scale: u32,
         amount_scale: u32,
         base_idx: usize,
         quote_idx: usize,
@@ -309,24 +322,23 @@ impl Accounts {
         let user_idx = self.ensure_user_idx(user_id);
 
         match (side, order_type) {
-            (OrderSide::Sell, _) => {
-                self.lock_balance_indexed(user_idx, asset_idx_sell(base_idx), client_order_id, base_18, None)
-            }
+            (OrderSide::Sell, _) => self.lock_balance_indexed(
+                user_idx,
+                asset_idx_sell(base_idx),
+                client_order_id,
+                base_18,
+                None,
+            ),
             (OrderSide::Buy, OrderType::Limit { price, .. }) => {
-                if price.0 <= Decimal::ZERO {
-                    return Err(ExchangeRejectReason::Engine(
-                        match_engine::RejectReason::InvalidPrice,
-                    ));
-                }
-                let needed_18 = mul_price_amount_18(price.0, amount, amount_scale)
+                let limit_p_18 = price_to_i128(*price, price_scale)?;
+                let needed_18 = mul_price_amount_18(*price, price_scale, amount, amount_scale)
                     .ok_or(ExchangeRejectReason::InsufficientBalance)?;
-                let limit_p_18 = decimal_to_i128(price.0);
                 self.lock_balance_indexed(
                     user_idx,
                     quote_idx,
                     client_order_id,
                     needed_18,
-                    limit_p_18,
+                    Some(limit_p_18),
                 )
             }
             (OrderSide::Buy, OrderType::Market) => {
@@ -378,7 +390,7 @@ impl Accounts {
         seller_order_id: ClientOrderId,
         buyer_role: OrderRole,
         seller_role: OrderRole,
-        price: Decimal,
+        price: Price,
         amount: Amount,
         spec: &MarketSpec,
     ) -> (Decimal, Decimal) {
@@ -393,6 +405,7 @@ impl Accounts {
             seller_role,
             price,
             amount,
+            spec.price_scale,
             spec.amount_scale,
             base_idx,
             quote_idx,
@@ -409,15 +422,16 @@ impl Accounts {
         seller_order_id: ClientOrderId,
         buyer_role: OrderRole,
         seller_role: OrderRole,
-        price: Decimal,
+        price: Price,
         amount: Amount,
+        price_scale: u32,
         amount_scale: u32,
         base_idx: usize,
         quote_idx: usize,
     ) -> (Decimal, Decimal) {
         let base_18 = amount_to_i128(amount, amount_scale).expect("matched amount fits i128");
-        let quote_18 =
-            mul_price_amount_18(price, amount, amount_scale).expect("quote qty fits i128");
+        let quote_18 = mul_price_amount_18(price, price_scale, amount, amount_scale)
+            .expect("quote qty fits i128");
 
         // 1. Debit buyer locked quote (plus price improvement refund if limit buy)
         let buyer_res = self
@@ -483,7 +497,10 @@ impl Accounts {
             self.fee_vault[quote_idx] += seller_fee_18;
         }
 
-        (i128_to_decimal(buyer_fee_18), i128_to_decimal(seller_fee_18))
+        (
+            i128_to_decimal(buyer_fee_18),
+            i128_to_decimal(seller_fee_18),
+        )
     }
 
     pub fn release_reservation(&mut self, order_id: ClientOrderId) {
@@ -506,22 +523,19 @@ impl Accounts {
         client_order_id: ClientOrderId,
         side: OrderSide,
         new_amount: Amount,
-        new_price: Decimal,
+        new_price: Price,
         spec: &MarketSpec,
     ) -> Result<ReservationSnapshot, ExchangeRejectReason> {
         let base_18 = amount_to_i128(new_amount, spec.amount_scale)?;
-        if new_price <= Decimal::ZERO {
-            return Err(ExchangeRejectReason::Engine(
-                match_engine::RejectReason::InvalidPrice,
-            ));
-        }
+        let new_limit_p_18 = price_to_i128(new_price, spec.price_scale)?;
 
         let (needed_18, new_limit_price_18) = match side {
             OrderSide::Sell => (base_18, None),
             OrderSide::Buy => {
-                let quote_18 = mul_price_amount_18(new_price, new_amount, spec.amount_scale)
-                    .ok_or(ExchangeRejectReason::InsufficientBalance)?;
-                (quote_18, decimal_to_i128(new_price))
+                let quote_18 =
+                    mul_price_amount_18(new_price, spec.price_scale, new_amount, spec.amount_scale)
+                        .ok_or(ExchangeRejectReason::InsufficientBalance)?;
+                (quote_18, Some(new_limit_p_18))
             }
         };
 
@@ -590,40 +604,71 @@ fn asset_idx_sell(base_idx: usize) -> usize {
     base_idx
 }
 
+fn try_fixed_to_decimal<T: FixedPoint>(
+    value: T,
+    scale: u32,
+    invalid_reason: RejectReason,
+) -> Result<Decimal, ExchangeRejectReason>
+where
+    T::Raw: TryInto<i128>,
+{
+    if !value.is_valid_order() {
+        return Err(ExchangeRejectReason::Engine(invalid_reason));
+    }
+    let val = value
+        .into_raw()
+        .try_into()
+        .map_err(|_| ExchangeRejectReason::Engine(invalid_reason))?;
+    Ok(Decimal::from_i128_with_scale(val, scale).normalize())
+}
+
 pub fn try_amount_to_decimal(
     amount: Amount,
     amount_scale: u32,
 ) -> Result<Decimal, ExchangeRejectReason> {
-    if !amount.is_positive() || amount > Amount::MAX_ORDER {
-        return Err(ExchangeRejectReason::Engine(
-            match_engine::RejectReason::InvalidAmount,
-        ));
+    try_fixed_to_decimal(amount, amount_scale, RejectReason::InvalidAmount)
+}
+
+pub fn try_price_to_decimal(
+    price: Price,
+    price_scale: u32,
+) -> Result<Decimal, ExchangeRejectReason> {
+    try_fixed_to_decimal(price, price_scale, RejectReason::InvalidPrice)
+}
+
+#[inline]
+fn fixed_to_i128<T: FixedPoint>(
+    value: T,
+    scale: u32,
+    invalid_reason: RejectReason,
+) -> Result<i128, ExchangeRejectReason>
+where
+    T::Raw: TryInto<i128>,
+{
+    if !value.is_valid_order() {
+        return Err(ExchangeRejectReason::Engine(invalid_reason));
     }
-    let val = i128::try_from(amount.raw()).map_err(|_| {
-        ExchangeRejectReason::Engine(match_engine::RejectReason::InvalidAmount)
-    })?;
-    Ok(Decimal::from_i128_with_scale(val, amount_scale).normalize())
+    let raw = value
+        .into_raw()
+        .try_into()
+        .map_err(|_| ExchangeRejectReason::Engine(invalid_reason))?;
+    if scale <= INTERNAL_SCALE {
+        raw.checked_mul(POW10[(INTERNAL_SCALE - scale) as usize])
+            .ok_or(ExchangeRejectReason::Engine(invalid_reason))
+    } else {
+        decimal_to_i128(Decimal::from_i128_with_scale(raw, scale))
+            .ok_or(ExchangeRejectReason::Engine(invalid_reason))
+    }
 }
 
 #[inline]
 fn amount_to_i128(amount: Amount, amount_scale: u32) -> Result<i128, ExchangeRejectReason> {
-    if !amount.is_positive() || amount > Amount::MAX_ORDER {
-        return Err(ExchangeRejectReason::Engine(
-            match_engine::RejectReason::InvalidAmount,
-        ));
-    }
-    let raw = i128::try_from(amount.raw())
-        .map_err(|_| ExchangeRejectReason::Engine(match_engine::RejectReason::InvalidAmount))?;
-    if amount_scale <= INTERNAL_SCALE {
-        raw.checked_mul(POW10[(INTERNAL_SCALE - amount_scale) as usize])
-            .ok_or(ExchangeRejectReason::Engine(
-                match_engine::RejectReason::InvalidAmount,
-            ))
-    } else {
-        decimal_to_i128(Decimal::from_i128_with_scale(raw, amount_scale)).ok_or(
-            ExchangeRejectReason::Engine(match_engine::RejectReason::InvalidAmount),
-        )
-    }
+    fixed_to_i128(amount, amount_scale, RejectReason::InvalidAmount)
+}
+
+#[inline]
+fn price_to_i128(price: Price, price_scale: u32) -> Result<i128, ExchangeRejectReason> {
+    fixed_to_i128(price, price_scale, RejectReason::InvalidPrice)
 }
 
 #[inline]
@@ -648,18 +693,23 @@ fn decimal_to_i128(d: Decimal) -> Option<i128> {
 }
 
 #[inline]
-fn mul_price_amount_18(price: Decimal, amount: Amount, amount_scale: u32) -> Option<i128> {
-    let total_scale = amount_scale + price.scale();
-    if total_scale <= INTERNAL_SCALE {
-        let raw = i128::try_from(amount.raw()).ok()?;
-        if let Some(prod) = raw.checked_mul(price.mantissa())
-            && let Some(scaled) = prod.checked_mul(POW10[(INTERNAL_SCALE - total_scale) as usize])
-        {
-            return Some(scaled);
-        }
+fn mul_price_amount_18(
+    price: Price,
+    price_scale: u32,
+    amount: Amount,
+    amount_scale: u32,
+) -> Option<i128> {
+    let total_scale = price_scale + amount_scale;
+    if total_scale <= INTERNAL_SCALE
+        && let (Ok(p), Ok(a)) = (i128::try_from(price.raw()), i128::try_from(amount.raw()))
+        && let Some(prod) = p.checked_mul(a)
+        && let Some(scaled) = prod.checked_mul(POW10[(INTERNAL_SCALE - total_scale) as usize])
+    {
+        return Some(scaled);
     }
+    let price_dec = try_price_to_decimal(price, price_scale).ok()?;
     let qty_dec = try_amount_to_decimal(amount, amount_scale).ok()?;
-    let prod = price.normalize().checked_mul(qty_dec)?;
+    let prod = price_dec.checked_mul(qty_dec)?;
     decimal_to_i128(prod)
 }
 
@@ -675,7 +725,8 @@ fn mul_price18_amount_18(price_18: i128, amount: Amount, amount_scale: u32) -> O
         }
     }
     let price_dec = i128_to_decimal(price_18);
-    mul_price_amount_18(price_dec, amount, amount_scale)
+    let qty_dec = try_amount_to_decimal(amount, amount_scale).ok()?;
+    decimal_to_i128(price_dec.checked_mul(qty_dec)?)
 }
 
 #[inline]

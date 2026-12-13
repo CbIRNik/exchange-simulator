@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    accounts::try_amount_to_decimal,
+    accounts::{try_amount_to_decimal, try_price_to_decimal},
     contract::{Asset, ExecEvent, MarketPayload, OrderRole, Symbol},
     journal::{Journal, JournalRecord},
 };
@@ -71,14 +71,18 @@ impl ExchangeAnalytics {
         }
     }
 
-    pub fn consume_journal(&mut self, journal: &Journal, amount_scales: &FxHashMap<Symbol, u32>) {
+    pub fn consume_journal(
+        &mut self,
+        journal: &Journal,
+        scales: &FxHashMap<Symbol, (u32, u32)>,
+    ) {
         for record in journal.records_since(self.last_seq) {
-            let scale = amount_scales.get(&record.symbol).copied().unwrap_or(6);
-            self.ingest_record(record, scale);
+            let (price_scale, amount_scale) = scales.get(&record.symbol).copied().unwrap_or((8, 6));
+            self.ingest_record(record, price_scale, amount_scale);
         }
     }
 
-    pub fn ingest_record(&mut self, record: &JournalRecord, amount_scale: u32) {
+    pub fn ingest_record(&mut self, record: &JournalRecord, price_scale: u32, amount_scale: u32) {
         if self.last_seq.is_some_and(|prev| record.seq <= prev) {
             return;
         }
@@ -120,8 +124,12 @@ impl ExchangeAnalytics {
             let stats = self.market_stats.entry(ev.symbol.clone()).or_default();
             match &ev.payload {
                 MarketPayload::Bbo(bbo) => {
-                    stats.best_bid = bbo.bid.map(|b| b.price.0.normalize());
-                    stats.best_ask = bbo.ask.map(|a| a.price.0.normalize());
+                    stats.best_bid = bbo
+                        .bid
+                        .and_then(|b| try_price_to_decimal(b.price, price_scale).ok());
+                    stats.best_ask = bbo
+                        .ask
+                        .and_then(|a| try_price_to_decimal(a.price, price_scale).ok());
                     match (stats.best_bid, stats.best_ask) {
                         (Some(bid), Some(ask)) => {
                             stats.spread = Some((ask - bid).normalize());
@@ -134,7 +142,7 @@ impl ExchangeAnalytics {
                     }
                 }
                 MarketPayload::Trade(trade) => {
-                    let px = trade.price.0.normalize();
+                    let px = try_price_to_decimal(trade.price, price_scale).unwrap_or(Decimal::ZERO);
                     let qty = try_amount_to_decimal(trade.amount, amount_scale)
                         .unwrap_or(Decimal::ZERO);
                     let quote_vol = (px * qty).normalize();

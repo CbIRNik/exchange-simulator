@@ -32,7 +32,10 @@ fn sym() -> Symbol {
 }
 
 fn px(s: &str) -> Price {
-    Price(s.parse::<Decimal>().unwrap())
+    let val = (s.parse::<Decimal>().unwrap() * Decimal::from(100))
+        .round()
+        .mantissa();
+    Price(u128::try_from(val).unwrap())
 }
 
 fn build_exchange(clock: SimClock) -> SpotExchange<SimClock> {
@@ -41,7 +44,7 @@ fn build_exchange(clock: SimClock) -> SpotExchange<SimClock> {
     spec.price_scale = 2;
     spec.amount_scale = 6;
     spec.tick_size = Some(px("0.50"));
-    spec.lot_size = 100_000;
+    spec.lot_size = Some(Amount(100_000));
     spec.self_trade_action = SelfTradeAction::Skip;
     ex.add_spot_market(spec).unwrap();
     ex

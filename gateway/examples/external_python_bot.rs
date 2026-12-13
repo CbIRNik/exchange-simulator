@@ -71,7 +71,7 @@ impl SyncBot for LiquidityMaker {
             amount: Amount(ONE_BTC),
             order_type: OrderType::Limit {
                 post_only: true,
-                price: Price(Decimal::new(10_000_000, 2)), // 100,000.00
+                price: Price(10_000_000), // 100,000.00 @ price_scale=2
                 tif: TimeInForce::GTC,
             },
         });
@@ -82,7 +82,7 @@ impl SyncBot for LiquidityMaker {
             amount: Amount(ONE_BTC),
             order_type: OrderType::Limit {
                 post_only: true,
-                price: Price(Decimal::new(10_005_000, 2)), // 100,050.00
+                price: Price(10_005_000), // 100,050.00 @ price_scale=2
                 tif: TimeInForce::GTC,
             },
         });
@@ -104,10 +104,10 @@ fn main() {
         },
     );
     let mut spec = MarketSpec::new(symbol.clone(), btc.clone(), usdt.clone());
-    spec.tick_size = Some(Price(Decimal::new(50, 2)));
+    spec.tick_size = Some(Price(50));
     spec.price_scale = 2;
     spec.amount_scale = 6;
-    spec.lot_size = 1_000;
+    spec.lot_size = Some(Amount(1_000));
     spec.self_trade_action = SelfTradeAction::Skip;
     exchange.add_spot_market(spec).expect("market spec");
 

@@ -172,7 +172,6 @@ pub struct CancelAllCmd {
 pub enum ExchangeRejectReason {
     SymbolNotFound,
     DuplicateClientOrderId,
-    InvalidLotSize,
     InsufficientBalance,
     OrderNotFound,
     Unauthorized,
@@ -185,7 +184,6 @@ impl fmt::Display for ExchangeRejectReason {
         match self {
             Self::SymbolNotFound => write!(f, "SymbolNotFound"),
             Self::DuplicateClientOrderId => write!(f, "DuplicateClientOrderId"),
-            Self::InvalidLotSize => write!(f, "InvalidLotSize"),
             Self::InsufficientBalance => write!(f, "InsufficientBalance"),
             Self::OrderNotFound => write!(f, "OrderNotFound"),
             Self::Unauthorized => write!(f, "Unauthorized"),

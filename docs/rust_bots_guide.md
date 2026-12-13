@@ -95,15 +95,14 @@ SpotExchange<SimClock, MatchEngine>
 
 Перед отправкой ордеров важно учитывать масштабы инструмента из `MarketSpec`:
 
-- **`Price(Decimal)`**: цена задаётся как `rust_decimal::Decimal`.
-  - Должна быть строго `> 0`.
-  - Количество знаков после запятой не должно превышать `price_scale` (по умолчанию `DEFAULT_PRICE_SCALE = 8`, в примерах часто ставят `2`).
-  - Если задан `tick_size = Some(Price(...))`, цена должна быть кратна `tick_size`, иначе движок отклонит ордер (`InvalidTickSize`).
-- **`Amount(u128)`**: объём базового актива задаётся в **целых минимальных единицах** (`10^amount_scale`).
+- **`Price(u128)`**: цена задаётся в **целых минимальных единицах (тиках)** (`10^price_scale`).
+  - Например, при `price_scale = 2`: `100_000.00` = `Price(10_000_000)`, `0.50` = `Price(50)`.
+  - Цена должна быть `> 0`, не больше `Price::MAX_ORDER` (`u64::MAX`), и кратна `tick_size` (если задан), иначе движок отклонит ордер (`InvalidPrice` или `InvalidTickSize`).
+- **`Amount(u128)`**: объём базового актива задаётся в **целых минимальных единицах (лотах)** (`10^amount_scale`).
   - Например, при `amount_scale = 6`:
     - `1.0 BTC` = `Amount(1_000_000)`
     - `0.25 BTC` = `Amount(250_000)`
-  - Объём должен быть `> 0`, не больше `u64::MAX`, и кратен `lot_size` (если `lot_size > 1`), иначе OMS вернёт `InvalidLotSize`.
+  - Объём должен быть `> 0`, не больше `Amount::MAX_ORDER` (`u64::MAX`), и кратен `lot_size` (если задан), иначе движок вернёт `InvalidAmount` или `InvalidLotSize`.
 - **`client_order_id: Uuid`**: уникальный идентификатор ордера на стороне клиента. Повторный `ClientOrderId` приведёт к отклонению `DuplicateClientOrderId`.
 
 ---
@@ -253,7 +252,7 @@ BotCommand::PlaceOrder {
     amount: Amount(500_000), // 0.5 BTC при amount_scale = 6
     order_type: OrderType::Limit {
         post_only: true,
-        price: Price(Decimal::new(10_000_000, 2)), // 100_000.00
+        price: Price(10_000_000), // 100_000.00 при price_scale = 2
         tif: TimeInForce::GTC, // GTC | IOC | FOK
     },
 }
@@ -388,7 +387,7 @@ impl SyncBot for SimpleMarketMaker {
             amount: Amount(ONE_BTC),
             order_type: OrderType::Limit {
                 post_only: true,
-                price: Price(Decimal::new(10_000_000, 2)), // 100_000.00
+                price: Price(10_000_000), // 100_000.00 при price_scale = 2
                 tif: TimeInForce::GTC,
             },
         });
@@ -399,7 +398,7 @@ impl SyncBot for SimpleMarketMaker {
             amount: Amount(ONE_BTC),
             order_type: OrderType::Limit {
                 post_only: true,
-                price: Price(Decimal::new(10_005_000, 2)), // 100_050.00
+                price: Price(10_005_000), // 100_050.00 при price_scale = 2
                 tif: TimeInForce::GTC,
             },
         });
@@ -458,8 +457,8 @@ fn main() {
     let mut spec = MarketSpec::new(symbol.clone(), btc.clone(), usdt.clone());
     spec.price_scale = 2;
     spec.amount_scale = 6;
-    spec.tick_size = Some(Price(Decimal::new(50, 2))); // шаг цены 0.50
-    spec.lot_size = 1_000; // шаг объёма 0.001 BTC
+    spec.tick_size = Some(Price(50)); // шаг цены 0.50 при price_scale = 2
+    spec.lot_size = Some(Amount(1_000)); // шаг объёма 0.001 BTC при amount_scale = 6
     spec.self_trade_action = SelfTradeAction::Skip;
     exchange.add_spot_market(spec).expect("valid market spec");
 

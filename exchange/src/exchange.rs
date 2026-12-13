@@ -11,7 +11,9 @@ use smallvec::smallvec;
 use uuid::Uuid;
 
 use crate::{
-    accounts::{AccountValuation, Accounts, FeeSchedule, try_amount_to_decimal},
+    accounts::{
+        AccountValuation, Accounts, FeeSchedule, try_amount_to_decimal, try_price_to_decimal,
+    },
     analytics::ExchangeAnalytics,
     contract::{
         AmendOrderCmd, Asset, Balance, CancelAllCmd, CancelOrderCmd, Exchange, ExchangeOutput,
@@ -113,10 +115,13 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
                 continue;
             }
             let bbo = market.engine.bbo();
-            let mark = match (bbo.bid, bbo.ask) {
-                (Some(bid), Some(ask)) => Some((bid.price.0 + ask.price.0) / Decimal::TWO),
-                (Some(bid), None) => Some(bid.price.0),
-                (None, Some(ask)) => Some(ask.price.0),
+            let ps = market.spec.price_scale;
+            let bid_px = bbo.bid.and_then(|b| try_price_to_decimal(b.price, ps).ok());
+            let ask_px = bbo.ask.and_then(|a| try_price_to_decimal(a.price, ps).ok());
+            let mark = match (bid_px, ask_px) {
+                (Some(bid), Some(ask)) => Some((bid + ask) / Decimal::TWO),
+                (Some(bid), None) => Some(bid),
+                (None, Some(ask)) => Some(ask),
                 (None, None) => None,
             };
             if let Some(px) = mark {
@@ -132,10 +137,15 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
     }
 
     pub fn sync_analytics(&self, analytics: &mut ExchangeAnalytics) {
-        let scales: FxHashMap<Symbol, u32> = self
+        let scales: FxHashMap<Symbol, (u32, u32)> = self
             .markets
             .iter()
-            .map(|(sym, entry)| (sym.clone(), entry.market.spec.amount_scale))
+            .map(|(sym, entry)| {
+                (
+                    sym.clone(),
+                    (entry.market.spec.price_scale, entry.market.spec.amount_scale),
+                )
+            })
             .collect();
         analytics.consume_journal(&self.journal, &scales);
     }
@@ -250,8 +260,9 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
             seller_order_id,
             buyer_role,
             seller_role,
-            trade.price.0,
+            trade.price,
             trade.amount,
+            spec.price_scale,
             spec.amount_scale,
             base_idx,
             quote_idx,
@@ -334,7 +345,7 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
         let market = &mut entry.market;
         let spec = &market.spec;
 
-        if let Err(reason) = self.oms.pre_check_new_order(&cmd, spec) {
+        if let Err(reason) = self.oms.pre_check_new_order(&cmd) {
             return self.reject_place(&cmd, reason);
         }
 
@@ -361,6 +372,7 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             cmd.side,
             cmd.amount,
             &cmd.order_type,
+            spec.price_scale,
             spec.amount_scale,
             base_idx,
             quote_idx,
@@ -552,7 +564,7 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
         let market = &mut entry.market;
         let spec = &market.spec;
 
-        let tracked = match self.oms.pre_check_amend(&cmd, spec) {
+        let tracked = match self.oms.pre_check_amend(&cmd) {
             Ok(order) => order.clone(),
             Err(reason) => return self.reject_amend(&cmd, reason),
         };
@@ -566,7 +578,7 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             cmd.client_order_id,
             tracked.side,
             target_amount,
-            target_price.0,
+            target_price,
             spec,
         ) {
             Ok(snap) => snap,
@@ -855,9 +867,8 @@ fn estimate_market_buy_cost<E: Engine>(
             }
             let take_raw = min(need_raw, lvl_raw);
             let take_dec = try_amount_to_decimal(Amount::new(take_raw), market.spec.amount_scale)?;
-            let cost = lvl
-                .price
-                .0
+            let price_dec = try_price_to_decimal(lvl.price, market.spec.price_scale)?;
+            let cost = price_dec
                 .checked_mul(take_dec)
                 .ok_or(ExchangeRejectReason::InsufficientBalance)?;
             total_cost += cost;
