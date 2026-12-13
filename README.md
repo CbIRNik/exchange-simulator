@@ -1,8 +1,8 @@
 # Exchange Simulator
 
-Детерминированный симулятор спотовой биржи и торговых ботов на Rust: движок сведения ордеров (`match-engine`), учёт балансов/комиссий и OMS (`exchange`), симулятор сетевых задержек и тикового барьера (`gateway`), а также API для подключения ботов на Rust и внешних языках (через NDJSON).
+Детерминированный симулятор спотовой биржи и торговых ботов на Rust: учёт балансов/комиссий и OMS (`exchange`), симулятор сетевых задержек и тикового барьера (`gateway`), интеграция с движком сведения ордеров (`match-engine`), а также API для подключения ботов на Rust и внешних языках (через NDJSON).
 
-> **Примечание по зависимостям:** `match-engine` использует внешнюю git-зависимость `arena-allocator` (см. корневой `Cargo.toml`). При сборке в закрытой сети проверьте настройки `.git/config` или переопределите источник через `[patch]` в Cargo.
+> **Примечание:** Движок сведения ордеров `match-engine` вынесен в отдельный репозиторий (`https://github.com/CbIRNik/match-engine.git`). Для локальной разработки без пуша в корневом `Cargo.toml` можно временно использовать секцию `[patch."https://github.com/CbIRNik/match-engine.git"]`.
 
 ---
 
@@ -10,12 +10,12 @@
 
 | Модуль / крейт | Путь | Назначение |
 | --- | --- | --- |
-| `match-engine` | `crates/match-engine` | Стакан ордеров и матчинг: Price-Time FIFO, `Market` и `Limit` (`GTC`/`IOC`/`FOK`), `post_only`, `SelfTradeAction::Skip`, `tick_size` и `price_scale`, BBO, глубина стакана и публичные сделки |
 | `clock` | `crates/clock` | Источник времени в наносекундах: детерминированный `SimClock` и системный `SystemClock` |
 | `exchange` | `exchange` | Спотовая биржа `SpotExchange`: `Oms` (идемпотентность `ClientOrderId`, `lot_size`, проверка прав отмены), `Accounts` (резервирование средств, расчёт с улучшением цены, комиссии `FeeSchedule`), `Journal` |
 | `gateway` | `gateway` | Очередь задержек (`tx_latency_ns` / `rx_latency_ns`), синхронизация тиков (`TickConfig`, `ThinkPolicy`), разделённый Input/Output (`Bot`, `SyncBot`, `ThreadedBot`, `ProcessBot`) и режим без задержек (`with_delays(false)`) |
 | `bot` | `bot` | Пример многоагентной симуляции на `BTC/USDT` (быстрый и медленный маркет-мейкеры, арбитражник и noise-тейкер) |
-| `backtest` | `.` (`src/main.rs`) | Прогон сценариев тестирования `match-engine` по истории ордеров и бенчмарк `benches/match_engine.rs` |
+| `backtest` | `.` (`src/main.rs`) | Прогон сценариев тестирования `match-engine` по истории ордеров |
+| `match-engine` | внешняя git-зависимость | Стакан ордеров и матчинг (отдельный репозиторий `CbIRNik/match-engine`; бенчмарки также перенесены туда) |
 
 ---
 
@@ -44,11 +44,10 @@ cargo run -p bot
   cargo run -p gateway --example external_python_bot
   ```
 
-### Прогон тестовых ордеров и бенчмарк движка
+### Прогон тестовых ордеров движка
 
 ```bash
 cargo run -p backtest
-cargo bench --bench match_engine
 ```
 
 ---
@@ -62,7 +61,7 @@ cargo bench --bench match_engine
 gateway = { git = "https://github.com/CbIRNik/exchange-simulator.git" }
 exchange = { git = "https://github.com/CbIRNik/exchange-simulator.git" }
 clock = { git = "https://github.com/CbIRNik/exchange-simulator.git" }
-match-engine = { git = "https://github.com/CbIRNik/exchange-simulator.git" }
+match-engine = { git = "https://github.com/CbIRNik/match-engine.git" }
 ```
 
 Подробное руководство с описанием `SyncBot`, `ThreadedBot`, `Bot` (`NotReady`), шкал `Price`/`Amount`, событий, команд и готовым `main.rs` см. в [docs/rust_bots_guide.md](docs/rust_bots_guide.md).

@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod analytics;
 pub mod contract;
 pub mod exchange;
 pub mod journal;
@@ -6,10 +7,12 @@ pub mod market;
 pub mod oms;
 
 pub use crate::{
-    accounts::{Accounts, FeeSchedule},
+    accounts::{AccountValuation, Accounts, FeeSchedule},
+    analytics::{BotMetrics, Candle, ExchangeAnalytics, MarketStats},
     contract::{
-        Asset, Balance, CancelOrderCmd, Exchange, ExchangeOutput, ExchangeRejectReason, ExecEvent,
-        ExecutionReport, MarketEvent, MarketPayload, OrderRole, PlaceOrderCmd, Symbol,
+        AmendOrderCmd, Asset, Balance, CancelAllCmd, CancelOrderCmd, Exchange, ExchangeOutput,
+        ExchangeRejectReason, ExecEvent, ExecutionReport, MarketEvent, MarketPayload, OrderRole,
+        PlaceOrderCmd, Symbol,
     },
     exchange::SpotExchange,
     journal::{Journal, JournalRecord},

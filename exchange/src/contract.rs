@@ -8,6 +8,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::oms::TrackedOrder;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Asset(pub String);
@@ -69,6 +71,22 @@ pub struct CancelOrderCmd {
     pub user_id: Uuid,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmendOrderCmd {
+    pub symbol: Symbol,
+    pub client_order_id: ClientOrderId,
+    pub user_id: Uuid,
+    pub new_amount: Option<Amount>,
+    pub new_price: Option<Price>,
+    pub post_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelAllCmd {
+    pub user_id: Uuid,
+    pub symbol: Option<Symbol>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExchangeRejectReason {
     SymbolNotFound,
@@ -105,6 +123,12 @@ pub enum OrderRole {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecEvent {
     Placed {
+        order_id: ClientOrderId,
+        side: OrderSide,
+        amount: Amount,
+        price: Price,
+    },
+    Amended {
         order_id: ClientOrderId,
         side: OrderSide,
         amount: Amount,
@@ -167,7 +191,10 @@ pub struct ExchangeOutput {
 pub trait Exchange {
     fn place_order(&mut self, cmd: PlaceOrderCmd) -> ExchangeOutput;
     fn cancel_order(&mut self, cmd: CancelOrderCmd) -> ExchangeOutput;
+    fn amend_order(&mut self, cmd: AmendOrderCmd) -> ExchangeOutput;
+    fn cancel_all(&mut self, cmd: CancelAllCmd) -> ExchangeOutput;
     fn bbo(&self, symbol: &Symbol) -> Option<Bbo>;
     fn depth(&self, symbol: &Symbol, limit: usize) -> Option<OrderBookSnapshot>;
     fn balance(&self, user_id: Uuid, asset: &Asset) -> Option<Balance>;
+    fn open_orders(&self, user_id: Uuid, symbol: Option<&Symbol>) -> Vec<TrackedOrder>;
 }

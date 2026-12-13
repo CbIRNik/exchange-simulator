@@ -29,7 +29,7 @@ edition = "2024"
 gateway = { git = "https://github.com/CbIRNik/exchange-simulator.git" }
 exchange = { git = "https://github.com/CbIRNik/exchange-simulator.git" }
 clock = { git = "https://github.com/CbIRNik/exchange-simulator.git" }
-match-engine = { git = "https://github.com/CbIRNik/exchange-simulator.git" }
+match-engine = { git = "https://github.com/CbIRNik/match-engine.git" }
 
 rust_decimal = "1.43.0"
 uuid = { version = "1.29.3", features = ["v4"] }
@@ -53,13 +53,7 @@ gateway = { git = "ssh://git@github.com/CbIRNik/exchange-simulator.git" }
 ### Важные замечания по зависимостям
 
 - **Edition 2024**: убедитесь, что установлен актуальный Rust toolchain (`rustc` с поддержкой `edition = "2024"`).
-- **Транзитивная зависимость `arena-allocator`**: крейт `match-engine` использует `arena-allocator` по Git-ссылке из корневого `Cargo.toml`. Если в вашей среде требуется другой URL или локальная копия `arena-allocator`, переопределите её в своём `Cargo.toml` через `[patch]`:
-
-```toml
-[patch."http://77.239.127.114/desme-trading/arena-allocator"]
-arena-allocator = { path = "../arena-allocator" }
-```
-
+- **Отдельный репозиторий `match-engine`**: движок сведения ордеров подключается из собственного Git-репозитория (`https://github.com/CbIRNik/match-engine.git`).
 - **Локальное тестирование правок до `git push`**:
 
 ```toml
@@ -67,7 +61,9 @@ arena-allocator = { path = "../arena-allocator" }
 gateway = { path = "../exchange-simulator/gateway" }
 exchange = { path = "../exchange-simulator/exchange" }
 clock = { path = "../exchange-simulator/crates/clock" }
-match-engine = { path = "../exchange-simulator/crates/match-engine" }
+
+[patch."https://github.com/CbIRNik/match-engine.git"]
+match-engine = { path = "../match-engine" }
 ```
 
 ---
@@ -226,6 +222,7 @@ for ev in &input.events {
         },
         BotEvent::Execution(rep) => match &rep.event {
             ExecEvent::Placed { order_id, side, amount, price } => {}
+            ExecEvent::Amended { order_id, side, amount, price } => {}
             ExecEvent::Trade { trade_id, order_id, role, side, price, amount, fee, fee_asset } => {}
             ExecEvent::Cancelled { order_id, remaining_amount, reason } => {}
             ExecEvent::Rejected { order_id, reason } => {}
@@ -234,12 +231,14 @@ for ev in &input.events {
 }
 ```
 
-Доступ к снапшоту (если в `BotAccountConfig` вызван `.with_snapshot_assets(...)` или `.with_snapshot(true)`):
+Доступ к снапшоту (если в `BotAccountConfig` включены нужные опции):
 
 ```rust
 if let Some(snap) = &input.snapshot {
-    let bbo = snap.bbo.get(&symbol);         // Option<&Bbo>
-    let usdt_bal = snap.balances.get(&usdt); // Option<&Balance { available, locked }>
+    let bbo = snap.bbo.get(&symbol);              // Option<&Bbo>
+    let usdt_bal = snap.balances.get(&usdt);      // Option<&Balance { available, locked }>
+    let depth = snap.depth.get(&symbol);          // Option<&OrderBookSnapshot> (при with_snapshot_depth)
+    let open = &snap.open_orders;                 // &[TrackedOrder] (при with_snapshot_open_orders(true))
 }
 ```
 
@@ -271,11 +270,26 @@ BotCommand::PlaceOrder {
 }
 ```
 
-- **Отмена ордера**:
+- **Отмена ордера / отмена всех ордеров**:
 ```rust
 BotCommand::CancelOrder {
     symbol: symbol.clone(),
     client_order_id: active_order_id,
+}
+
+BotCommand::CancelAll {
+    symbol: Some(symbol.clone()), // или None для отмены по всем рынкам
+}
+```
+
+- **Изменение ордера (`AmendOrder`)** *(уменьшение объёма по той же цене сохраняет FIFO-позицию)*:
+```rust
+BotCommand::AmendOrder {
+    symbol: symbol.clone(),
+    client_order_id: active_order_id,
+    new_amount: Some(Amount(250_000)),
+    new_price: None,
+    post_only: true,
 }
 ```
 
@@ -288,11 +302,14 @@ use std::time::Duration;
 use gateway::{BotAccountConfig, ThinkPolicy, TickConfig};
 
 // Настройки аккаунта конкретного бота:
-// - tx_latency_ns: сетевая задержка от бота к бирже (в нс)
-// - rx_latency_ns: сетевая задержка от биржи к боту (в нс)
+// - tx_latency_ns / rx_latency_ns: базовая сетевая задержка (в нс)
+// - with_jitter_ns: детерминированный джиттер задержек (0..=jitter нс)
 let account_cfg = BotAccountConfig::new(bot_user_id, 150_000, 150_000)
+    .with_jitter_ns(50_000, 50_000)
     .with_subscriptions(vec![symbol.clone()])             // на какие пары получать MarketEvent
     .with_snapshot_assets(vec![btc.clone(), usdt.clone()]) // включает snapshot BBO + балансов
+    .with_snapshot_depth(10)                              // добавляет L2-снимок стакана (топ-10 уровней)
+    .with_snapshot_open_orders(true)                      // добавляет список активных ордеров бота
     .with_think_policy(ThinkPolicy::Blocking);            // или ThinkPolicy::Budget(Duration::from_millis(5))
 
 // Глобальные параметры тика:
@@ -303,6 +320,12 @@ let tick_cfg = TickConfig {
     max_tick_wall_time: Some(Duration::from_millis(50)),
 };
 ```
+
+Для длительных live-симуляций и аналитики в `SpotExchange` доступны:
+- `with_max_journal_records(limit)` и `with_max_closed_orders(limit)` — ограничение истории в памяти;
+- `journal().records_since(after_seq)` / `drain_records()` — инкрементальное чтение журнала;
+- `user_valuation(user_id, &usdt)` — текущий Mark-to-Market equity и PnL;
+- `ExchangeAnalytics::new(timeframe_ns, max_candles)` + `exchange.sync_analytics(&mut analytics)` — OHLCV-свечи, спред и метрики по каждому боту.
 
 > Если требуется режим без симуляции задержек (например, для прямого подключения поверх реальной сети или unit-тестов), используйте `gateway.with_delays(false)` вместе с `gateway.submit(...)` и `gateway.poll_events(...)`.
 

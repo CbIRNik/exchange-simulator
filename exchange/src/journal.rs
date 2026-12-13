@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -15,12 +17,29 @@ pub struct JournalRecord {
 #[derive(Debug, Default)]
 pub struct Journal {
     next_seq: u64,
-    records: Vec<JournalRecord>,
+    records: VecDeque<JournalRecord>,
+    max_records: Option<usize>,
 }
 
 impl Journal {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_records(limit: usize) -> Self {
+        Self {
+            max_records: Some(limit),
+            ..Self::default()
+        }
+    }
+
+    pub fn set_max_records(&mut self, limit: Option<usize>) {
+        self.max_records = limit;
+        if let Some(max) = limit {
+            while self.records.len() > max {
+                self.records.pop_front();
+            }
+        }
     }
 
     pub fn alloc_seq(&mut self) -> u64 {
@@ -37,13 +56,20 @@ impl Journal {
         reports: Vec<ExecutionReport>,
         market_events: Vec<MarketEvent>,
     ) -> ExchangeOutput {
-        self.records.push(JournalRecord {
-            seq,
-            ts_ns,
-            symbol,
-            reports: reports.clone(),
-            market_events: market_events.clone(),
-        });
+        if self.max_records != Some(0) {
+            if let Some(max) = self.max_records {
+                while self.records.len() >= max {
+                    self.records.pop_front();
+                }
+            }
+            self.records.push_back(JournalRecord {
+                seq,
+                ts_ns,
+                symbol,
+                reports: reports.clone(),
+                market_events: market_events.clone(),
+            });
+        }
         ExchangeOutput {
             seq,
             ts_ns,
@@ -52,8 +78,29 @@ impl Journal {
         }
     }
 
-    pub fn records(&self) -> &[JournalRecord] {
+    pub fn records(&self) -> &VecDeque<JournalRecord> {
         &self.records
+    }
+
+    /// Returns buffered records with `seq > after_seq` (or from oldest buffered if `None`).
+    pub fn records_since(&self, after_seq: Option<u64>) -> impl Iterator<Item = &JournalRecord> {
+        let start = match after_seq {
+            None => 0,
+            Some(target) => self.records.partition_point(|r| r.seq <= target),
+        };
+        self.records.iter().skip(start)
+    }
+
+    pub fn drain_records(&mut self) -> Vec<JournalRecord> {
+        self.records.drain(..).collect()
+    }
+
+    pub fn total_emitted(&self) -> u64 {
+        self.next_seq
+    }
+
+    pub fn latest_seq(&self) -> Option<u64> {
+        self.records.back().map(|r| r.seq)
     }
 
     pub fn len(&self) -> usize {

@@ -5,7 +5,9 @@ use std::{
 };
 
 use clock::{Clock, SimClock};
-use exchange::{CancelOrderCmd, Exchange, ExchangeOutput, PlaceOrderCmd};
+use exchange::{
+    AmendOrderCmd, CancelAllCmd, CancelOrderCmd, Exchange, ExchangeOutput, PlaceOrderCmd,
+};
 use rustc_hash::FxHashMap;
 use uuid::Uuid;
 
@@ -66,7 +68,10 @@ pub struct Gateway<X: Exchange, C: Clock = SimClock> {
     next_seq: u64,
     current_tick: u64,
     base_ts_ns: Option<u64>,
+    jitter_state: u64,
 }
+
+const DEFAULT_JITTER_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
 impl<X: Exchange, C: Clock> Gateway<X, C> {
     pub fn new(exchange: X, clock: C) -> Self {
@@ -80,7 +85,13 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
             next_seq: 0,
             current_tick: 0,
             base_ts_ns: None,
+            jitter_state: DEFAULT_JITTER_SEED,
         }
+    }
+
+    pub fn with_jitter_seed(mut self, seed: u64) -> Self {
+        self.jitter_state = if seed == 0 { DEFAULT_JITTER_SEED } else { seed };
+        self
     }
 
     pub fn with_delays(mut self, enabled: bool) -> Self {
@@ -143,10 +154,13 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
         let Some(acc) = self.accounts.get(&user_id) else {
             return Err(GatewayError::AccountNotRegistered);
         };
+        let tx_base = acc.config.tx_latency_ns;
+        let tx_jitter = acc.config.tx_jitter_ns;
 
         let now = self.clock.now_ns();
         if self.delays_enabled {
-            let deliver_at_ns = now.saturating_add(acc.config.tx_latency_ns);
+            let latency = self.sample_latency_ns(tx_base, tx_jitter);
+            let deliver_at_ns = now.saturating_add(latency);
             self.schedule(deliver_at_ns, TaskKind::InboundCommand { user_id, cmd });
         } else {
             self.execute_command_now(user_id, cmd);
@@ -175,6 +189,20 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
         }));
     }
 
+    fn sample_latency_ns(&mut self, base_ns: u64, jitter_ns: u64) -> u64 {
+        if jitter_ns == 0 {
+            return base_ns;
+        }
+        // Deterministic SplitMix64/LCG step for reproducible jitter.
+        self.jitter_state = self
+            .jitter_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let span = jitter_ns.saturating_add(1);
+        let offset = (self.jitter_state >> 16) % span;
+        base_ns.saturating_add(offset)
+    }
+
     fn execute_command_now(&mut self, user_id: Uuid, cmd: BotCommand) {
         let output = match cmd {
             BotCommand::PlaceOrder {
@@ -198,6 +226,24 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
                 symbol,
                 client_order_id,
                 user_id,
+            }),
+            BotCommand::AmendOrder {
+                symbol,
+                client_order_id,
+                new_amount,
+                new_price,
+                post_only,
+            } => self.exchange.amend_order(AmendOrderCmd {
+                symbol,
+                client_order_id,
+                user_id,
+                new_amount,
+                new_price,
+                post_only,
+            }),
+            BotCommand::CancelAll { symbol } => self.exchange.cancel_all(CancelAllCmd {
+                user_id,
+                symbol,
             }),
         };
 
@@ -235,9 +281,12 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
         let Some(acc) = self.accounts.get(&user_id) else {
             return;
         };
+        let rx_base = acc.config.rx_latency_ns;
+        let rx_jitter = acc.config.rx_jitter_ns;
 
         if self.delays_enabled {
-            let deliver_at_ns = now_ns.saturating_add(acc.config.rx_latency_ns);
+            let latency = self.sample_latency_ns(rx_base, rx_jitter);
+            let deliver_at_ns = now_ns.saturating_add(latency);
             self.schedule(deliver_at_ns, TaskKind::DeliverEvent { user_id, event });
         } else if let Some(acc) = self.accounts.get_mut(&user_id) {
             acc.inbox.push_back(event);
@@ -250,9 +299,15 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
 
         let snapshot = if acc.config.include_snapshot {
             let mut bbo = FxHashMap::default();
+            let mut depth = FxHashMap::default();
             for sym in &acc.config.subscriptions {
                 if let Some(level) = self.exchange.bbo(sym) {
                     bbo.insert(sym.clone(), level);
+                }
+                if let Some(limit) = acc.config.snapshot_depth_limit
+                    && let Some(book_depth) = self.exchange.depth(sym, limit)
+                {
+                    depth.insert(sym.clone(), book_depth);
                 }
             }
             let mut balances = FxHashMap::default();
@@ -261,7 +316,17 @@ impl<X: Exchange, C: Clock> Gateway<X, C> {
                     balances.insert(asset.clone(), bal);
                 }
             }
-            Some(BotSnapshot { bbo, balances })
+            let open_orders = if acc.config.include_open_orders {
+                self.exchange.open_orders(user_id, None)
+            } else {
+                Vec::new()
+            };
+            Some(BotSnapshot {
+                bbo,
+                balances,
+                depth,
+                open_orders,
+            })
         } else {
             None
         };

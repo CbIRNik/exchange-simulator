@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use exchange::{Asset, Balance, ExecutionReport, MarketEvent, Symbol};
-use match_engine::{Amount, Bbo, ClientOrderId, OrderSide, OrderType};
+use exchange::{Asset, Balance, ExecutionReport, MarketEvent, Symbol, TrackedOrder};
+use match_engine::{Amount, Bbo, ClientOrderId, OrderBookSnapshot, OrderSide, OrderType, Price};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -18,6 +18,20 @@ pub enum BotCommand {
     CancelOrder {
         symbol: Symbol,
         client_order_id: ClientOrderId,
+    },
+    AmendOrder {
+        symbol: Symbol,
+        client_order_id: ClientOrderId,
+        #[serde(default)]
+        new_amount: Option<Amount>,
+        #[serde(default)]
+        new_price: Option<Price>,
+        #[serde(default)]
+        post_only: bool,
+    },
+    CancelAll {
+        #[serde(default)]
+        symbol: Option<Symbol>,
     },
 }
 
@@ -40,6 +54,10 @@ impl BotEvent {
 pub struct BotSnapshot {
     pub bbo: FxHashMap<Symbol, Bbo>,
     pub balances: FxHashMap<Asset, Balance>,
+    #[serde(default, skip_serializing_if = "FxHashMap::is_empty")]
+    pub depth: FxHashMap<Symbol, OrderBookSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_orders: Vec<TrackedOrder>,
 }
 
 /// Input pushed to a bot on every tick (non-blocking, independent of previous decision readiness).
@@ -96,18 +114,13 @@ pub enum TickDecision {
     NotReady,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThinkPolicy {
     /// Wait up to the global tick wall-time cap (or indefinitely if global cap is `None`).
+    #[default]
     Blocking,
     /// Wait at most `Duration` for this bot's decision before marking the tick `NotReady`.
     Budget(Duration),
-}
-
-impl Default for ThinkPolicy {
-    fn default() -> Self {
-        Self::Blocking
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -131,8 +144,12 @@ pub struct BotAccountConfig {
     pub user_id: Uuid,
     pub tx_latency_ns: u64,
     pub rx_latency_ns: u64,
+    pub tx_jitter_ns: u64,
+    pub rx_jitter_ns: u64,
     pub subscriptions: Vec<Symbol>,
     pub snapshot_assets: Vec<Asset>,
+    pub snapshot_depth_limit: Option<usize>,
+    pub include_open_orders: bool,
     pub include_snapshot: bool,
     pub think_policy: ThinkPolicy,
 }
@@ -143,11 +160,21 @@ impl BotAccountConfig {
             user_id,
             tx_latency_ns,
             rx_latency_ns,
+            tx_jitter_ns: 0,
+            rx_jitter_ns: 0,
             subscriptions: Vec::new(),
             snapshot_assets: Vec::new(),
+            snapshot_depth_limit: None,
+            include_open_orders: false,
             include_snapshot: false,
             think_policy: ThinkPolicy::default(),
         }
+    }
+
+    pub fn with_jitter_ns(mut self, tx_jitter_ns: u64, rx_jitter_ns: u64) -> Self {
+        self.tx_jitter_ns = tx_jitter_ns;
+        self.rx_jitter_ns = rx_jitter_ns;
+        self
     }
 
     pub fn with_subscriptions(mut self, symbols: Vec<Symbol>) -> Self {
@@ -158,6 +185,20 @@ impl BotAccountConfig {
     pub fn with_snapshot_assets(mut self, assets: Vec<Asset>) -> Self {
         self.snapshot_assets = assets;
         self.include_snapshot = true;
+        self
+    }
+
+    pub fn with_snapshot_depth(mut self, limit: usize) -> Self {
+        self.snapshot_depth_limit = Some(limit);
+        self.include_snapshot = true;
+        self
+    }
+
+    pub fn with_snapshot_open_orders(mut self, enabled: bool) -> Self {
+        self.include_open_orders = enabled;
+        if enabled {
+            self.include_snapshot = true;
+        }
         self
     }
 

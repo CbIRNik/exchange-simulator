@@ -28,6 +28,10 @@ impl Default for FeeSchedule {
 }
 
 #[derive(Debug, Clone)]
+pub struct ReservationSnapshot {
+    reservation: Reservation,
+}
+#[derive(Debug, Clone)]
 struct Reservation {
     user_id: Uuid,
     asset: Asset,
@@ -35,9 +39,17 @@ struct Reservation {
     limit_price: Option<Decimal>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccountValuation {
+    pub equity: Decimal,
+    pub deposited_value: Decimal,
+    pub pnl: Decimal,
+}
+
 #[derive(Debug, Default)]
 pub struct Accounts {
     balances: FxHashMap<(Uuid, Asset), Balance>,
+    deposited_totals: FxHashMap<(Uuid, Asset), Decimal>,
     fee_vault: FxHashMap<Asset, Decimal>,
     reservations: FxHashMap<ClientOrderId, Reservation>,
     user_fees: FxHashMap<Uuid, FeeSchedule>,
@@ -58,12 +70,79 @@ impl Accounts {
 
     pub fn deposit(&mut self, user_id: Uuid, asset: impl Into<Asset>, amount: Decimal) {
         assert!(amount >= Decimal::ZERO, "deposit amount must be non-negative");
-        let bal = self.balances.entry((user_id, asset.into())).or_default();
-        bal.available += amount.normalize();
+        let asset = asset.into();
+        let norm = amount.normalize();
+        let bal = self.balances.entry((user_id, asset.clone())).or_default();
+        bal.available += norm;
+        *self
+            .deposited_totals
+            .entry((user_id, asset))
+            .or_default() += norm;
     }
 
     pub fn balance(&self, user_id: Uuid, asset: &Asset) -> Option<Balance> {
         self.balances.get(&(user_id, asset.clone())).copied()
+    }
+
+    pub fn users(&self) -> Vec<Uuid> {
+        let mut users: Vec<Uuid> = self.balances.keys().map(|(u, _)| *u).collect();
+        users.sort_unstable();
+        users.dedup();
+        users
+    }
+
+    pub fn user_balances(&self, user_id: Uuid) -> Vec<(Asset, Balance)> {
+        let mut out: Vec<(Asset, Balance)> = self
+            .balances
+            .iter()
+            .filter(|((uid, _), _)| *uid == user_id)
+            .map(|((_, asset), bal)| (asset.clone(), *bal))
+            .collect();
+        out.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        out
+    }
+
+    pub fn all_balances(&self) -> impl Iterator<Item = (Uuid, &Asset, Balance)> {
+        self.balances
+            .iter()
+            .map(|((uid, asset), bal)| (*uid, asset, *bal))
+    }
+
+    pub fn deposited_total(&self, user_id: Uuid, asset: &Asset) -> Decimal {
+        self.deposited_totals
+            .get(&(user_id, asset.clone()))
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+    }
+
+    pub fn account_valuation(
+        &self,
+        user_id: Uuid,
+        mark_prices: &FxHashMap<Asset, Decimal>,
+    ) -> AccountValuation {
+        let equity: Decimal = self
+            .balances
+            .iter()
+            .filter(|((uid, _), _)| *uid == user_id)
+            .filter_map(|((_, asset), bal)| {
+                mark_prices.get(asset).map(|px| bal.total() * *px)
+            })
+            .sum();
+
+        let deposited_value: Decimal = self
+            .deposited_totals
+            .iter()
+            .filter(|((uid, _), _)| *uid == user_id)
+            .filter_map(|((_, asset), dep)| {
+                mark_prices.get(asset).map(|px| *dep * *px)
+            })
+            .sum();
+
+        AccountValuation {
+            equity: equity.normalize(),
+            deposited_value: deposited_value.normalize(),
+            pnl: (equity - deposited_value).normalize(),
+        }
     }
 
     pub fn fee_vault(&self, asset: &Asset) -> Decimal {
@@ -270,6 +349,101 @@ impl Accounts {
         let unlock = min(bal.locked, res.remaining_locked);
         bal.locked -= unlock;
         bal.available += unlock;
+    }
+
+    /// Adjusts an active order reservation for an amend request and returns the previous
+    /// reservation snapshot so it can be restored atomically if the engine rejects the amend.
+    pub fn adjust_reservation_for_amend(
+        &mut self,
+        client_order_id: ClientOrderId,
+        side: OrderSide,
+        new_amount: Amount,
+        new_price: Decimal,
+        spec: &MarketSpec,
+    ) -> Result<ReservationSnapshot, ExchangeRejectReason> {
+        let base_qty = try_amount_to_decimal(new_amount, spec.amount_scale)?;
+        let norm_price = new_price.normalize();
+        if norm_price <= Decimal::ZERO {
+            return Err(ExchangeRejectReason::Engine(
+                match_engine::RejectReason::InvalidPrice,
+            ));
+        }
+
+        let (needed, new_limit_price) = match side {
+            OrderSide::Sell => (base_qty, None),
+            OrderSide::Buy => {
+                let quote_needed = norm_price
+                    .checked_mul(base_qty)
+                    .ok_or(ExchangeRejectReason::InsufficientBalance)?
+                    .normalize();
+                (quote_needed, Some(norm_price))
+            }
+        };
+
+        let old_res = self
+            .reservations
+            .get(&client_order_id)
+            .cloned()
+            .ok_or(ExchangeRejectReason::OrderNotFound)?;
+
+        let bal = self
+            .balances
+            .entry((old_res.user_id, old_res.asset.clone()))
+            .or_default();
+
+        if needed > old_res.remaining_locked {
+            let extra = needed - old_res.remaining_locked;
+            if bal.available < extra {
+                return Err(ExchangeRejectReason::InsufficientBalance);
+            }
+            bal.available -= extra;
+            bal.locked += extra;
+        } else if needed < old_res.remaining_locked {
+            let refund = min(bal.locked, old_res.remaining_locked - needed);
+            bal.locked -= refund;
+            bal.available += refund;
+        }
+
+        let res = self
+            .reservations
+            .get_mut(&client_order_id)
+            .expect("reservation checked above");
+        res.remaining_locked = needed;
+        res.limit_price = new_limit_price;
+
+        Ok(ReservationSnapshot {
+            reservation: old_res,
+        })
+    }
+
+    pub fn restore_reservation(
+        &mut self,
+        client_order_id: ClientOrderId,
+        snapshot: ReservationSnapshot,
+    ) {
+        let old = snapshot.reservation;
+        let current_locked = self
+            .reservations
+            .get(&client_order_id)
+            .map(|r| r.remaining_locked)
+            .unwrap_or(Decimal::ZERO);
+
+        let bal = self
+            .balances
+            .entry((old.user_id, old.asset.clone()))
+            .or_default();
+
+        if old.remaining_locked > current_locked {
+            let extra = old.remaining_locked - current_locked;
+            bal.available -= extra;
+            bal.locked += extra;
+        } else if old.remaining_locked < current_locked {
+            let refund = min(bal.locked, current_locked - old.remaining_locked);
+            bal.locked -= refund;
+            bal.available += refund;
+        }
+
+        self.reservations.insert(client_order_id, old);
     }
 }
 

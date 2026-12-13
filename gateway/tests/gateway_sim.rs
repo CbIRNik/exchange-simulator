@@ -322,7 +322,7 @@ fn deterministic_replay_produces_identical_journal() {
                 max_tick_wall_time: Some(Duration::from_millis(50)),
             },
         );
-        gw.exchange().journal().records().to_vec()
+        gw.exchange().journal().records().iter().cloned().collect::<Vec<_>>()
     }
 
     let r1 = run_once();
@@ -338,3 +338,134 @@ fn deterministic_replay_produces_identical_journal() {
 
 #[allow(dead_code)]
 fn _assert_bot_object_safe(_b: &dyn Bot) {}
+
+#[test]
+fn snapshot_includes_depth_and_open_orders_and_supports_amend_cancel_all_with_jitter() {
+    use std::sync::{Arc, Mutex};
+
+    struct InspectBot {
+        seen_depth: Arc<Mutex<Vec<usize>>>,
+        seen_open_orders: Arc<Mutex<Vec<usize>>>,
+        placed_once: bool,
+        amended_once: bool,
+        cancelled_all: bool,
+    }
+
+    impl SyncBot for InspectBot {
+        fn on_tick(&mut self, input: &gateway::TickInput) -> Vec<BotCommand> {
+            if let Some(snap) = &input.snapshot {
+                let ask_levels = snap
+                    .depth
+                    .get(&sym())
+                    .map(|d| d.asks.len())
+                    .unwrap_or(0);
+                self.seen_depth.lock().unwrap().push(ask_levels);
+                self.seen_open_orders
+                    .lock()
+                    .unwrap()
+                    .push(snap.open_orders.len());
+            }
+
+            if !self.placed_once && input.tick == 0 {
+                self.placed_once = true;
+                return vec![
+                    BotCommand::PlaceOrder {
+                        symbol: sym(),
+                        client_order_id: Uuid::from_u128(10),
+                        side: OrderSide::Sell,
+                        amount: Amount(UNIT),
+                        order_type: OrderType::Limit {
+                            post_only: true,
+                            price: px("101.00"),
+                            tif: TimeInForce::GTC,
+                        },
+                    },
+                    BotCommand::PlaceOrder {
+                        symbol: sym(),
+                        client_order_id: Uuid::from_u128(11),
+                        side: OrderSide::Sell,
+                        amount: Amount(UNIT),
+                        order_type: OrderType::Limit {
+                            post_only: true,
+                            price: px("102.00"),
+                            tif: TimeInForce::GTC,
+                        },
+                    },
+                ];
+            }
+            if !self.amended_once && input.tick == 3 {
+                self.amended_once = true;
+                return vec![BotCommand::AmendOrder {
+                    symbol: sym(),
+                    client_order_id: Uuid::from_u128(10),
+                    new_amount: Some(Amount(UNIT / 2)),
+                    new_price: None,
+                    post_only: true,
+                }];
+            }
+            if !self.cancelled_all && input.tick == 6 {
+                self.cancelled_all = true;
+                return vec![BotCommand::CancelAll { symbol: Some(sym()) }];
+            }
+            Vec::new()
+        }
+    }
+
+    fn run_sim(seed: u64) -> (Vec<usize>, Vec<usize>, Vec<exchange::JournalRecord>) {
+        let clock = SimClock::new(0);
+        let mut ex = SpotExchange::new(clock.clone());
+        let mut spec = MarketSpec::new(sym(), btc(), usdt());
+        spec.price_scale = 2;
+        spec.amount_scale = 6;
+        ex.add_spot_market(spec).unwrap();
+        let uid = Uuid::from_u128(1);
+        ex.deposit(uid, btc(), Decimal::new(10, 0));
+
+        let seen_depth = Arc::new(Mutex::new(Vec::new()));
+        let seen_open_orders = Arc::new(Mutex::new(Vec::new()));
+        let mut gw = Gateway::new(ex, clock).with_jitter_seed(seed);
+        gw.register_sync_bot(
+            BotAccountConfig::new(uid, 100, 100)
+                .with_jitter_ns(300, 300)
+                .with_subscriptions(vec![sym()])
+                .with_snapshot_depth(5)
+                .with_snapshot_open_orders(true),
+            InspectBot {
+                seen_depth: Arc::clone(&seen_depth),
+                seen_open_orders: Arc::clone(&seen_open_orders),
+                placed_once: false,
+                amended_once: false,
+                cancelled_all: false,
+            },
+        );
+        gw.run_ticks(
+            10,
+            TickConfig {
+                tick_step_ns: 1_000,
+                max_tick_wall_time: Some(Duration::from_millis(50)),
+            },
+        );
+
+        let d = seen_depth.lock().unwrap().clone();
+        let o = seen_open_orders.lock().unwrap().clone();
+        let j = gw.exchange().journal().records().iter().cloned().collect();
+        (d, o, j)
+    }
+
+    let (d1, o1, j1) = run_sim(42);
+    let (d2, o2, j2) = run_sim(42);
+
+    // Same seed -> identical deterministic jitter & journal
+    assert_eq!(d1, d2);
+    assert_eq!(o1, o2);
+    assert_eq!(j1.len(), j2.len());
+    for (a, b) in j1.iter().zip(j2.iter()) {
+        assert_eq!(a.seq, b.seq);
+        assert_eq!(a.ts_ns, b.ts_ns);
+        assert_eq!(a.reports, b.reports);
+    }
+    // Depth reached 2 levels, open orders reached 2, then dropped to 0 after CancelAll
+    assert!(d1.contains(&2));
+    assert!(o1.contains(&2));
+    assert_eq!(*o1.last().unwrap(), 0);
+}

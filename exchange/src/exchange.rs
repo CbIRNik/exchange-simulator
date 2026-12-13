@@ -2,22 +2,24 @@ use std::cmp::min;
 
 use clock::{Clock, SystemClock};
 use match_engine::{
-    Amount, Bbo, Engine, EngineConfigError, EngineEvent, IncomingOrder, MatchEngine,
-    OrderBookSnapshot, OrderSide, OrderType, PublicTrade, SelfTradeAction,
+    AmendOrder, Amount, Bbo, Engine, EngineConfigError, EngineEvent, IncomingOrder, MatchEngine,
+    OrderBookSnapshot, OrderSide, OrderType, PublicTrade, SelfTradeAction, Trade,
 };
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
 use uuid::Uuid;
 
 use crate::{
-    accounts::{Accounts, FeeSchedule, try_amount_to_decimal},
+    accounts::{AccountValuation, Accounts, FeeSchedule, try_amount_to_decimal},
+    analytics::ExchangeAnalytics,
     contract::{
-        Asset, Balance, CancelOrderCmd, Exchange, ExchangeOutput, ExchangeRejectReason,
-        ExecEvent, ExecutionReport, MarketEvent, MarketPayload, OrderRole, PlaceOrderCmd, Symbol,
+        AmendOrderCmd, Asset, Balance, CancelAllCmd, CancelOrderCmd, Exchange, ExchangeOutput,
+        ExchangeRejectReason, ExecEvent, ExecutionReport, MarketEvent, MarketPayload, OrderRole,
+        PlaceOrderCmd, Symbol,
     },
     journal::Journal,
     market::{Market, MarketSpec},
-    oms::{Oms, OrderStatus},
+    oms::{Oms, OrderStatus, TrackedOrder},
 };
 
 pub struct SpotExchange<C: Clock = SystemClock, E: Engine = MatchEngine> {
@@ -41,6 +43,16 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
             accounts: Accounts::new(default_fee),
             journal: Journal::new(),
         }
+    }
+
+    pub fn with_max_journal_records(mut self, limit: usize) -> Self {
+        self.journal.set_max_records(Some(limit));
+        self
+    }
+
+    pub fn with_max_closed_orders(mut self, limit: usize) -> Self {
+        self.oms.set_max_closed_orders(Some(limit));
+        self
     }
 
     pub fn add_market(&mut self, market: Market<E>) {
@@ -71,6 +83,46 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
         &self.clock
     }
 
+    pub fn open_orders(&self, user_id: Uuid, symbol: Option<&Symbol>) -> Vec<TrackedOrder> {
+        self.oms.open_orders(user_id, symbol)
+    }
+
+    /// Builds a mark-price map denominated in `quote_asset` using BBO mid/best prices of matching spot markets.
+    pub fn spot_mark_prices(&self, quote_asset: &Asset) -> FxHashMap<Asset, Decimal> {
+        let mut prices = FxHashMap::default();
+        prices.insert(quote_asset.clone(), Decimal::ONE);
+        for market in self.markets.values() {
+            if market.spec.quote_asset != *quote_asset {
+                continue;
+            }
+            let bbo = market.engine.bbo();
+            let mark = match (bbo.bid, bbo.ask) {
+                (Some(bid), Some(ask)) => Some((bid.price.0 + ask.price.0) / Decimal::TWO),
+                (Some(bid), None) => Some(bid.price.0),
+                (None, Some(ask)) => Some(ask.price.0),
+                (None, None) => None,
+            };
+            if let Some(px) = mark {
+                prices.insert(market.spec.base_asset.clone(), px.normalize());
+            }
+        }
+        prices
+    }
+
+    pub fn user_valuation(&self, user_id: Uuid, quote_asset: &Asset) -> AccountValuation {
+        let prices = self.spot_mark_prices(quote_asset);
+        self.accounts.account_valuation(user_id, &prices)
+    }
+
+    pub fn sync_analytics(&self, analytics: &mut ExchangeAnalytics) {
+        let scales: FxHashMap<Symbol, u32> = self
+            .markets
+            .iter()
+            .map(|(sym, m)| (sym.clone(), m.spec.amount_scale))
+            .collect();
+        analytics.consume_journal(&self.journal, &scales);
+    }
+
     fn reject_place(
         &mut self,
         cmd: &PlaceOrderCmd,
@@ -98,20 +150,137 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
         cmd: &CancelOrderCmd,
         reason: ExchangeRejectReason,
     ) -> ExchangeOutput {
+        self.reject_simple(&cmd.symbol, cmd.user_id, cmd.client_order_id, reason)
+    }
+
+    fn reject_amend(
+        &mut self,
+        cmd: &AmendOrderCmd,
+        reason: ExchangeRejectReason,
+    ) -> ExchangeOutput {
+        self.reject_simple(&cmd.symbol, cmd.user_id, cmd.client_order_id, reason)
+    }
+
+    fn reject_simple(
+        &mut self,
+        symbol: &Symbol,
+        user_id: Uuid,
+        client_order_id: match_engine::ClientOrderId,
+        reason: ExchangeRejectReason,
+    ) -> ExchangeOutput {
         let ts_ns = self.clock.now_ns();
         let seq = self.journal.alloc_seq();
         let report = ExecutionReport {
             seq,
             ts_ns,
-            user_id: cmd.user_id,
-            symbol: cmd.symbol.clone(),
+            user_id,
+            symbol: symbol.clone(),
             event: ExecEvent::Rejected {
-                order_id: cmd.client_order_id,
+                order_id: client_order_id,
                 reason,
             },
         };
         self.journal
-            .append(seq, ts_ns, cmd.symbol.clone(), vec![report], Vec::new())
+            .append(seq, ts_ns, symbol.clone(), vec![report], Vec::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_matched_trade(
+        &mut self,
+        symbol: &Symbol,
+        taker_user_id: Uuid,
+        taker_side: OrderSide,
+        trade: &Trade,
+        spec: &MarketSpec,
+        seq: u64,
+        ts_ns: u64,
+        reports: &mut Vec<ExecutionReport>,
+        market_events: &mut Vec<MarketEvent>,
+    ) {
+        let maker_side = self.oms.on_maker_fill(trade.maker_order_id, trade.amount);
+        let (buyer_order_id, seller_order_id, buyer_role, seller_role) = match taker_side {
+            OrderSide::Buy => (
+                trade.taker_order_id,
+                trade.maker_order_id,
+                OrderRole::Taker,
+                OrderRole::Maker,
+            ),
+            OrderSide::Sell => (
+                trade.maker_order_id,
+                trade.taker_order_id,
+                OrderRole::Maker,
+                OrderRole::Taker,
+            ),
+        };
+
+        let (buyer_fee, seller_fee) = self.accounts.settle_trade(
+            trade.buyer_id,
+            trade.seller_id,
+            buyer_order_id,
+            seller_order_id,
+            buyer_role,
+            seller_role,
+            trade.price.0,
+            trade.amount,
+            spec,
+        );
+
+        let (maker_id, maker_fee, maker_fee_asset, taker_fee, taker_fee_asset) = match taker_side {
+            OrderSide::Buy => (
+                trade.seller_id,
+                seller_fee,
+                spec.quote_asset.clone(),
+                buyer_fee,
+                spec.base_asset.clone(),
+            ),
+            OrderSide::Sell => (
+                trade.buyer_id,
+                buyer_fee,
+                spec.base_asset.clone(),
+                seller_fee,
+                spec.quote_asset.clone(),
+            ),
+        };
+
+        reports.push(ExecutionReport {
+            seq,
+            ts_ns,
+            user_id: maker_id,
+            symbol: symbol.clone(),
+            event: ExecEvent::Trade {
+                trade_id: trade.trade_id,
+                order_id: trade.maker_order_id,
+                role: OrderRole::Maker,
+                side: maker_side,
+                price: trade.price,
+                amount: trade.amount,
+                fee: maker_fee,
+                fee_asset: maker_fee_asset,
+            },
+        });
+        reports.push(ExecutionReport {
+            seq,
+            ts_ns,
+            user_id: taker_user_id,
+            symbol: symbol.clone(),
+            event: ExecEvent::Trade {
+                trade_id: trade.trade_id,
+                order_id: trade.taker_order_id,
+                role: OrderRole::Taker,
+                side: taker_side,
+                price: trade.price,
+                amount: trade.amount,
+                fee: taker_fee,
+                fee_asset: taker_fee_asset,
+            },
+        });
+
+        market_events.push(MarketEvent {
+            seq,
+            ts_ns,
+            symbol: symbol.clone(),
+            payload: MarketPayload::Trade(PublicTrade::from_trade(trade, taker_side)),
+        });
     }
 }
 
@@ -208,92 +377,17 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
                 }
                 EngineEvent::TradeExecuted(trade) => {
                     book_changed = true;
-                    let maker_side = self.oms.on_maker_fill(trade.maker_order_id, trade.amount);
-                    let (buyer_order_id, seller_order_id, buyer_role, seller_role) =
-                        match cmd.side {
-                            OrderSide::Buy => (
-                                trade.taker_order_id,
-                                trade.maker_order_id,
-                                OrderRole::Taker,
-                                OrderRole::Maker,
-                            ),
-                            OrderSide::Sell => (
-                                trade.maker_order_id,
-                                trade.taker_order_id,
-                                OrderRole::Maker,
-                                OrderRole::Taker,
-                            ),
-                        };
-
-                    let (buyer_fee, seller_fee) = self.accounts.settle_trade(
-                        trade.buyer_id,
-                        trade.seller_id,
-                        buyer_order_id,
-                        seller_order_id,
-                        buyer_role,
-                        seller_role,
-                        trade.price.0,
-                        trade.amount,
+                    self.settle_matched_trade(
+                        &cmd.symbol,
+                        cmd.user_id,
+                        cmd.side,
+                        &trade,
                         &spec,
+                        seq,
+                        ts_ns,
+                        &mut reports,
+                        &mut market_events,
                     );
-
-                    let (maker_id, maker_fee, maker_fee_asset, taker_fee, taker_fee_asset) =
-                        match cmd.side {
-                            OrderSide::Buy => (
-                                trade.seller_id,
-                                seller_fee,
-                                spec.quote_asset.clone(),
-                                buyer_fee,
-                                spec.base_asset.clone(),
-                            ),
-                            OrderSide::Sell => (
-                                trade.buyer_id,
-                                buyer_fee,
-                                spec.base_asset.clone(),
-                                seller_fee,
-                                spec.quote_asset.clone(),
-                            ),
-                        };
-
-                    reports.push(ExecutionReport {
-                        seq,
-                        ts_ns,
-                        user_id: maker_id,
-                        symbol: cmd.symbol.clone(),
-                        event: ExecEvent::Trade {
-                            trade_id: trade.trade_id,
-                            order_id: trade.maker_order_id,
-                            role: OrderRole::Maker,
-                            side: maker_side,
-                            price: trade.price,
-                            amount: trade.amount,
-                            fee: maker_fee,
-                            fee_asset: maker_fee_asset,
-                        },
-                    });
-                    reports.push(ExecutionReport {
-                        seq,
-                        ts_ns,
-                        user_id: cmd.user_id,
-                        symbol: cmd.symbol.clone(),
-                        event: ExecEvent::Trade {
-                            trade_id: trade.trade_id,
-                            order_id: trade.taker_order_id,
-                            role: OrderRole::Taker,
-                            side: cmd.side,
-                            price: trade.price,
-                            amount: trade.amount,
-                            fee: taker_fee,
-                            fee_asset: taker_fee_asset,
-                        },
-                    });
-
-                    market_events.push(MarketEvent {
-                        seq,
-                        ts_ns,
-                        symbol: cmd.symbol.clone(),
-                        payload: MarketPayload::Trade(PublicTrade::from_trade(&trade, cmd.side)),
-                    });
                 }
                 EngineEvent::OrderPlaced {
                     order_id,
@@ -338,6 +432,7 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
                         },
                     });
                 }
+                EngineEvent::OrderAmended { .. } => {}
             }
         }
 
@@ -420,6 +515,269 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             .append(seq, ts_ns, cmd.symbol, vec![report], market_events)
     }
 
+    fn amend_order(&mut self, cmd: AmendOrderCmd) -> ExchangeOutput {
+        let Some(market) = self.markets.get(&cmd.symbol) else {
+            return self.reject_amend(&cmd, ExchangeRejectReason::SymbolNotFound);
+        };
+        let spec = market.spec.clone();
+
+        let tracked = match self.oms.pre_check_amend(&cmd, &spec) {
+            Ok(order) => order.clone(),
+            Err(reason) => return self.reject_amend(&cmd, reason),
+        };
+        let Some(old_price) = tracked.price else {
+            return self.reject_amend(&cmd, ExchangeRejectReason::OrderAlreadyClosed);
+        };
+
+        let target_amount = cmd.new_amount.unwrap_or(tracked.remaining_amount);
+        let target_price = cmd.new_price.unwrap_or(old_price);
+        let snapshot = match self.accounts.adjust_reservation_for_amend(
+            cmd.client_order_id,
+            tracked.side,
+            target_amount,
+            target_price.0,
+            &spec,
+        ) {
+            Ok(snap) => snap,
+            Err(reason) => return self.reject_amend(&cmd, reason),
+        };
+
+        let engine_events = self
+            .markets
+            .get_mut(&cmd.symbol)
+            .expect("market checked above")
+            .engine
+            .amend_order(AmendOrder {
+                client_order_id: cmd.client_order_id,
+                new_amount: cmd.new_amount,
+                new_price: cmd.new_price,
+                post_only: cmd.post_only,
+            });
+
+        let ts_ns = self.clock.now_ns();
+        let seq = self.journal.alloc_seq();
+        let mut reports = Vec::with_capacity(engine_events.len() * 2);
+        let mut market_events = Vec::with_capacity(engine_events.len() + 1);
+
+        let mut amended = false;
+        let mut placed = false;
+        let mut rejected = false;
+        let mut cancelled = false;
+        let mut book_changed = false;
+        let mut snapshot = Some(snapshot);
+
+        for ev in engine_events {
+            match ev {
+                EngineEvent::OrderRejected { order_id, reason } => {
+                    rejected = true;
+                    if let Some(snap) = snapshot.take() {
+                        self.accounts.restore_reservation(order_id, snap);
+                    }
+                    reports.push(ExecutionReport {
+                        seq,
+                        ts_ns,
+                        user_id: cmd.user_id,
+                        symbol: cmd.symbol.clone(),
+                        event: ExecEvent::Rejected {
+                            order_id,
+                            reason: ExchangeRejectReason::Engine(reason),
+                        },
+                    });
+                }
+                EngineEvent::OrderAmended {
+                    order_id,
+                    amount,
+                    price,
+                    side,
+                } => {
+                    amended = true;
+                    book_changed = true;
+                    self.oms.apply_amended(order_id, amount, price);
+                    reports.push(ExecutionReport {
+                        seq,
+                        ts_ns,
+                        user_id: cmd.user_id,
+                        symbol: cmd.symbol.clone(),
+                        event: ExecEvent::Amended {
+                            order_id,
+                            side,
+                            amount,
+                            price,
+                        },
+                    });
+                }
+                EngineEvent::TradeExecuted(trade) => {
+                    book_changed = true;
+                    self.settle_matched_trade(
+                        &cmd.symbol,
+                        cmd.user_id,
+                        tracked.side,
+                        &trade,
+                        &spec,
+                        seq,
+                        ts_ns,
+                        &mut reports,
+                        &mut market_events,
+                    );
+                }
+                EngineEvent::OrderPlaced {
+                    order_id,
+                    amount,
+                    price,
+                    side,
+                } => {
+                    placed = true;
+                    book_changed = true;
+                    self.oms.apply_amended(order_id, amount, price);
+                    reports.push(ExecutionReport {
+                        seq,
+                        ts_ns,
+                        user_id: cmd.user_id,
+                        symbol: cmd.symbol.clone(),
+                        event: ExecEvent::Placed {
+                            order_id,
+                            side,
+                            amount,
+                            price,
+                        },
+                    });
+                }
+                EngineEvent::OrderCancelled {
+                    order_id,
+                    remaining_amount,
+                    reason,
+                } => {
+                    cancelled = true;
+                    self.accounts.release_reservation(order_id);
+                    self.oms.mark_cancelled(order_id);
+                    reports.push(ExecutionReport {
+                        seq,
+                        ts_ns,
+                        user_id: cmd.user_id,
+                        symbol: cmd.symbol.clone(),
+                        event: ExecEvent::Cancelled {
+                            order_id,
+                            remaining_amount,
+                            reason,
+                        },
+                    });
+                }
+            }
+        }
+
+        if !amended && !placed && !rejected && !cancelled {
+            self.accounts.release_reservation(cmd.client_order_id);
+            self.oms.mark_filled(cmd.client_order_id);
+        }
+
+        if book_changed
+            && let Some(bbo) = self.bbo(&cmd.symbol)
+        {
+            market_events.push(MarketEvent {
+                seq,
+                ts_ns,
+                symbol: cmd.symbol.clone(),
+                payload: MarketPayload::Bbo(bbo),
+            });
+        }
+
+        self.journal
+            .append(seq, ts_ns, cmd.symbol, reports, market_events)
+    }
+
+    fn cancel_all(&mut self, cmd: CancelAllCmd) -> ExchangeOutput {
+        if let Some(ref sym) = cmd.symbol
+            && !self.markets.contains_key(sym)
+        {
+            return ExchangeOutput {
+                seq: self.journal.total_emitted(),
+                ts_ns: self.clock.now_ns(),
+                reports: Vec::new(),
+                market_events: Vec::new(),
+            };
+        }
+
+        let open = self.oms.open_orders(cmd.user_id, cmd.symbol.as_ref());
+        let ts_ns = self.clock.now_ns();
+        if open.is_empty() {
+            return ExchangeOutput {
+                seq: self.journal.total_emitted(),
+                ts_ns,
+                reports: Vec::new(),
+                market_events: Vec::new(),
+            };
+        }
+
+        let mut by_symbol: FxHashMap<Symbol, Vec<ExecutionReport>> = FxHashMap::default();
+        let mut symbol_order: Vec<Symbol> = Vec::new();
+        for tracked in open {
+            let Some(market) = self.markets.get_mut(&tracked.symbol) else {
+                continue;
+            };
+            let Some(EngineEvent::OrderCancelled {
+                order_id,
+                remaining_amount,
+                reason,
+            }) = market.engine.cancel_order(tracked.client_order_id)
+            else {
+                continue;
+            };
+
+            self.accounts.release_reservation(order_id);
+            self.oms.mark_cancelled(order_id);
+
+            let entry = by_symbol.entry(tracked.symbol.clone()).or_insert_with(|| {
+                symbol_order.push(tracked.symbol.clone());
+                Vec::new()
+            });
+            entry.push(ExecutionReport {
+                seq: 0,
+                ts_ns,
+                user_id: cmd.user_id,
+                symbol: tracked.symbol,
+                event: ExecEvent::Cancelled {
+                    order_id,
+                    remaining_amount,
+                    reason,
+                },
+            });
+        }
+
+        let mut seq = self.journal.total_emitted();
+        let mut all_reports = Vec::new();
+        let mut all_market_events = Vec::new();
+        for sym in symbol_order {
+            let Some(mut sym_reports) = by_symbol.remove(&sym) else {
+                continue;
+            };
+            seq = self.journal.alloc_seq();
+            for rep in &mut sym_reports {
+                rep.seq = seq;
+            }
+            let mut sym_market_events = Vec::new();
+            if let Some(bbo) = self.bbo(&sym) {
+                sym_market_events.push(MarketEvent {
+                    seq,
+                    ts_ns,
+                    symbol: sym.clone(),
+                    payload: MarketPayload::Bbo(bbo),
+                });
+            }
+            let out = self
+                .journal
+                .append(seq, ts_ns, sym, sym_reports, sym_market_events);
+            all_reports.extend(out.reports);
+            all_market_events.extend(out.market_events);
+        }
+
+        ExchangeOutput {
+            seq,
+            ts_ns,
+            reports: all_reports,
+            market_events: all_market_events,
+        }
+    }
+
     fn bbo(&self, symbol: &Symbol) -> Option<Bbo> {
         self.markets.get(symbol).map(|m| m.engine.bbo())
     }
@@ -430,6 +788,10 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
 
     fn balance(&self, user_id: Uuid, asset: &Asset) -> Option<Balance> {
         self.accounts.balance(user_id, asset)
+    }
+
+    fn open_orders(&self, user_id: Uuid, symbol: Option<&Symbol>) -> Vec<TrackedOrder> {
+        SpotExchange::open_orders(self, user_id, symbol)
     }
 }
 

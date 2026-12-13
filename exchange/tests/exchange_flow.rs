@@ -1,7 +1,8 @@
 use clock::SimClock;
 use exchange::{
-    Asset, Balance, CancelOrderCmd, Exchange, ExchangeRejectReason, ExecEvent, FeeSchedule,
-    MarketSpec, OrderRole, PlaceOrderCmd, SpotExchange, Symbol,
+    AmendOrderCmd, Asset, Balance, CancelAllCmd, CancelOrderCmd, Exchange, ExchangeAnalytics,
+    ExchangeRejectReason, ExecEvent, FeeSchedule, MarketSpec, OrderRole, OrderStatus,
+    PlaceOrderCmd, SpotExchange, Symbol,
 };
 use match_engine::{
     Amount, CancelReason, ClientOrderId, OrderSide, OrderType, Price, SelfTradeAction, TimeInForce,
@@ -455,4 +456,385 @@ fn random_1000_ops_preserve_exact_balance_conservation_and_zero_locked_after_dra
     assert_eq!(ex.accounts().total_locked(&usdt()), Decimal::ZERO);
     assert_eq!(ex.accounts().total_supply(&btc()), initial_btc);
     assert_eq!(ex.accounts().total_supply(&usdt()), initial_usdt);
+}
+
+#[test]
+fn live_limits_rotate_journal_and_oms_and_accounts_compute_valuation() {
+    let clock = SimClock::new(0);
+    let mut ex = SpotExchange::with_default_fee(
+        clock,
+        FeeSchedule {
+            maker_rate: Decimal::ZERO,
+            taker_rate: Decimal::ZERO,
+        },
+    )
+    .with_max_journal_records(3)
+    .with_max_closed_orders(2);
+
+    let mut spec = MarketSpec::new(sym(), btc(), usdt());
+    spec.price_scale = 2;
+    spec.amount_scale = 6;
+    spec.lot_size = 100_000;
+    ex.add_spot_market(spec).unwrap();
+
+    ex.deposit(user(1), usdt(), dec("10000"));
+    ex.deposit(user(2), btc(), dec("10"));
+
+    // Place 4 maker sell orders -> then match 3 of them via IOC buys so 3 orders close.
+    for i in 1..=4u128 {
+        ex.place_order(PlaceOrderCmd {
+            symbol: sym(),
+            client_order_id: cid(i),
+            user_id: user(2),
+            side: OrderSide::Sell,
+            amount: Amount(UNIT),
+            order_type: OrderType::Limit {
+                post_only: false,
+                price: px("100.00"),
+                tif: TimeInForce::GTC,
+            },
+        });
+    }
+    assert_eq!(ex.open_orders(user(2), Some(&sym())).len(), 4);
+
+    for i in 10..=12u128 {
+        ex.place_order(PlaceOrderCmd {
+            symbol: sym(),
+            client_order_id: cid(i),
+            user_id: user(1),
+            side: OrderSide::Buy,
+            amount: Amount(UNIT),
+            order_type: OrderType::Limit {
+                post_only: false,
+                price: px("100.00"),
+                tif: TimeInForce::IOC,
+            },
+        });
+    }
+
+    // Only 1 active order remains for user(2), and closed history in OMS is capped at 2.
+    let open = ex.open_orders(user(2), None);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].client_order_id, cid(4));
+    assert_eq!(ex.oms().active_count(), 1);
+    assert_eq!(ex.oms().closed_count(), 2);
+
+    // Journal ring buffer kept only last 3 records while total_emitted == 7.
+    assert_eq!(ex.journal().len(), 3);
+    assert_eq!(ex.journal().total_emitted(), 7);
+    let since: Vec<_> = ex.journal().records_since(Some(4)).collect();
+    assert_eq!(since.len(), 2);
+    assert_eq!(since[0].seq, 5);
+    assert_eq!(since[1].seq, 6);
+
+    // Accounts valuation & user list
+    assert_eq!(ex.accounts().users(), vec![user(1), user(2)]);
+    let val1 = ex.user_valuation(user(1), &usdt());
+    assert_eq!(val1.deposited_value, dec("10000"));
+    assert_eq!(val1.equity, dec("10000")); // 7000 USDT + 3 BTC * 100.00? Wait: 3*100 = 300 -> 9700 + 300 = 10000
+    assert_eq!(val1.pnl, Decimal::ZERO);
+}
+
+#[test]
+fn amend_order_adjusts_reservations_and_reject_restores_balance() {
+    let (mut ex, _) = setup_exchange(FeeSchedule {
+        maker_rate: Decimal::ZERO,
+        taker_rate: Decimal::ZERO,
+    });
+    ex.deposit(user(1), usdt(), dec("1000"));
+    ex.deposit(user(2), btc(), dec("10"));
+
+    let init_usdt = ex.accounts().total_supply(&usdt());
+    let init_btc = ex.accounts().total_supply(&btc());
+
+    // Maker sell at 105.00
+    ex.place_order(PlaceOrderCmd {
+        symbol: sym(),
+        client_order_id: cid(1),
+        user_id: user(2),
+        side: OrderSide::Sell,
+        amount: Amount(2 * UNIT),
+        order_type: OrderType::Limit {
+            post_only: false,
+            price: px("105.00"),
+            tif: TimeInForce::GTC,
+        },
+    });
+
+    // User 1 places buy 2 @ 100.00 -> locks 200 USDT
+    ex.place_order(PlaceOrderCmd {
+        symbol: sym(),
+        client_order_id: cid(2),
+        user_id: user(1),
+        side: OrderSide::Buy,
+        amount: Amount(2 * UNIT),
+        order_type: OrderType::Limit {
+            post_only: false,
+            price: px("100.00"),
+            tif: TimeInForce::GTC,
+        },
+    });
+    assert_eq!(
+        ex.balance(user(1), &usdt()),
+        Some(Balance {
+            available: dec("800"),
+            locked: dec("200")
+        })
+    );
+
+    // 1) Reduce amount to 1 @ 100.00 -> refunds 100 USDT
+    let red = ex.amend_order(AmendOrderCmd {
+        symbol: sym(),
+        client_order_id: cid(2),
+        user_id: user(1),
+        new_amount: Some(Amount(UNIT)),
+        new_price: None,
+        post_only: false,
+    });
+    assert!(matches!(
+        red.reports.as_slice(),
+        [rep] if matches!(rep.event, ExecEvent::Amended { amount, .. } if amount == Amount(UNIT))
+    ));
+    assert_eq!(
+        ex.balance(user(1), &usdt()),
+        Some(Balance {
+            available: dec("900"),
+            locked: dec("100")
+        })
+    );
+
+    // 2) Failed amend (post_only violation @ 105.00) must restore reservation to 100 USDT locked
+    let bad = ex.amend_order(AmendOrderCmd {
+        symbol: sym(),
+        client_order_id: cid(2),
+        user_id: user(1),
+        new_amount: Some(Amount(2 * UNIT)),
+        new_price: Some(px("105.00")),
+        post_only: true,
+    });
+    assert!(matches!(
+        bad.reports.as_slice(),
+        [rep] if matches!(rep.event, ExecEvent::Rejected { .. })
+    ));
+    assert_eq!(
+        ex.balance(user(1), &usdt()),
+        Some(Balance {
+            available: dec("900"),
+            locked: dec("100")
+        })
+    );
+    assert_eq!(ex.oms().get(cid(2)).unwrap().remaining_amount, Amount(UNIT));
+
+    // 3) Reprice to 105.00 with post_only=false -> crosses ask and settles completely
+    let fill = ex.amend_order(AmendOrderCmd {
+        symbol: sym(),
+        client_order_id: cid(2),
+        user_id: user(1),
+        new_amount: None,
+        new_price: Some(px("105.00")),
+        post_only: false,
+    });
+    assert!(fill.reports.iter().any(|r| matches!(r.event, ExecEvent::Trade { .. })));
+    assert_eq!(ex.oms().get(cid(2)).unwrap().status, OrderStatus::Filled);
+    assert_eq!(
+        ex.balance(user(1), &usdt()),
+        Some(Balance {
+            available: dec("895"),
+            locked: Decimal::ZERO
+        })
+    );
+    assert_eq!(
+        ex.balance(user(1), &btc()),
+        Some(Balance {
+            available: dec("1"),
+            locked: Decimal::ZERO
+        })
+    );
+    assert_eq!(ex.accounts().total_supply(&usdt()), init_usdt);
+    assert_eq!(ex.accounts().total_supply(&btc()), init_btc);
+}
+
+#[test]
+fn cancel_all_cancels_only_target_user_and_symbol_and_unlocks_funds() {
+    let clock = SimClock::new(0);
+    let mut ex = SpotExchange::new(clock);
+    for (s, base, quote) in [(sym(), btc(), usdt()), (Symbol::from("ETH/USDT"), Asset::from("ETH"), usdt())] {
+        let mut spec = MarketSpec::new(s, base, quote);
+        spec.price_scale = 2;
+        spec.amount_scale = 6;
+        ex.add_spot_market(spec).unwrap();
+    }
+
+    ex.deposit(user(1), usdt(), dec("10000"));
+    ex.deposit(user(2), usdt(), dec("10000"));
+
+    ex.place_order(PlaceOrderCmd {
+        symbol: sym(),
+        client_order_id: cid(1),
+        user_id: user(1),
+        side: OrderSide::Buy,
+        amount: Amount(UNIT),
+        order_type: OrderType::Limit {
+            post_only: false,
+            price: px("100.00"),
+            tif: TimeInForce::GTC,
+        },
+    });
+    ex.place_order(PlaceOrderCmd {
+        symbol: Symbol::from("ETH/USDT"),
+        client_order_id: cid(2),
+        user_id: user(1),
+        side: OrderSide::Buy,
+        amount: Amount(UNIT),
+        order_type: OrderType::Limit {
+            post_only: false,
+            price: px("50.00"),
+            tif: TimeInForce::GTC,
+        },
+    });
+    ex.place_order(PlaceOrderCmd {
+        symbol: sym(),
+        client_order_id: cid(3),
+        user_id: user(2),
+        side: OrderSide::Buy,
+        amount: Amount(UNIT),
+        order_type: OrderType::Limit {
+            post_only: false,
+            price: px("100.00"),
+            tif: TimeInForce::GTC,
+        },
+    });
+
+    // CancelAll only BTC/USDT for user(1) -> ETH/USDT order and user(2) stay open
+    let out1 = ex.cancel_all(CancelAllCmd {
+        user_id: user(1),
+        symbol: Some(sym()),
+    });
+    assert_eq!(out1.reports.len(), 1);
+    assert_eq!(ex.open_orders(user(1), None).len(), 1);
+    assert_eq!(ex.open_orders(user(2), None).len(), 1);
+    assert_eq!(
+        ex.balance(user(1), &usdt()),
+        Some(Balance {
+            available: dec("9950"),
+            locked: dec("50")
+        })
+    );
+
+    // CancelAll across all symbols for user(1)
+    let out2 = ex.cancel_all(CancelAllCmd {
+        user_id: user(1),
+        symbol: None,
+    });
+    assert_eq!(out2.reports.len(), 1);
+    assert!(ex.open_orders(user(1), None).is_empty());
+    assert_eq!(
+        ex.balance(user(1), &usdt()),
+        Some(Balance {
+            available: dec("10000"),
+            locked: Decimal::ZERO
+        })
+    );
+    assert_eq!(ex.open_orders(user(2), None).len(), 1);
+}
+
+#[test]
+fn analytics_aggregates_ohlcv_candles_spread_and_bot_metrics() {
+    let (mut ex, clock) = setup_exchange(FeeSchedule {
+        maker_rate: Decimal::new(1, 3), // 0.1%
+        taker_rate: Decimal::new(2, 3), // 0.2%
+    });
+    ex.deposit(user(1), usdt(), dec("10000"));
+    ex.deposit(user(2), btc(), dec("10"));
+
+    // Resting bid & ask for spread + two asks at different prices for OHLCV
+    ex.place_order(PlaceOrderCmd {
+        symbol: sym(),
+        client_order_id: cid(1),
+        user_id: user(1),
+        side: OrderSide::Buy,
+        amount: Amount(UNIT),
+        order_type: OrderType::Limit {
+            post_only: false,
+            price: px("99.00"),
+            tif: TimeInForce::GTC,
+        },
+    });
+    ex.place_order(PlaceOrderCmd {
+        symbol: sym(),
+        client_order_id: cid(2),
+        user_id: user(2),
+        side: OrderSide::Sell,
+        amount: Amount(UNIT),
+        order_type: OrderType::Limit {
+            post_only: false,
+            price: px("100.00"),
+            tif: TimeInForce::GTC,
+        },
+    });
+    ex.place_order(PlaceOrderCmd {
+        symbol: sym(),
+        client_order_id: cid(3),
+        user_id: user(2),
+        side: OrderSide::Sell,
+        amount: Amount(UNIT),
+        order_type: OrderType::Limit {
+            post_only: false,
+            price: px("105.00"),
+            tif: TimeInForce::GTC,
+        },
+    });
+
+    // Window 0 [1000..2000): 2 trades at 100.00 and 105.00
+    clock.set(1_200);
+    ex.place_order(PlaceOrderCmd {
+        symbol: sym(),
+        client_order_id: cid(4),
+        user_id: user(1),
+        side: OrderSide::Buy,
+        amount: Amount(2 * UNIT),
+        order_type: OrderType::Market,
+    });
+
+    // Window 1 [2000..3000): trade at 99.00
+    clock.set(2_500);
+    ex.place_order(PlaceOrderCmd {
+        symbol: sym(),
+        client_order_id: cid(5),
+        user_id: user(2),
+        side: OrderSide::Sell,
+        amount: Amount(UNIT / 2),
+        order_type: OrderType::Market,
+    });
+
+    let mut analytics = ExchangeAnalytics::new(1_000, 10);
+    ex.sync_analytics(&mut analytics);
+
+    let candles = analytics.candles(&sym()).unwrap();
+    assert_eq!(candles.len(), 2);
+    assert_eq!(candles[0].open, dec("100"));
+    assert_eq!(candles[0].high, dec("105"));
+    assert_eq!(candles[0].low, dec("100"));
+    assert_eq!(candles[0].close, dec("105"));
+    assert_eq!(candles[0].volume_base, dec("2"));
+    assert_eq!(candles[0].volume_quote, dec("205"));
+    assert_eq!(candles[0].trade_count, 2);
+
+    assert_eq!(candles[1].open, dec("99"));
+    assert_eq!(candles[1].close, dec("99"));
+    assert_eq!(candles[1].volume_base, dec("0.5"));
+
+    let stats = analytics.market_stats(&sym()).unwrap();
+    assert_eq!(stats.last_price, Some(dec("99")));
+    assert_eq!(stats.trade_count, 3);
+    assert_eq!(stats.total_volume_base, dec("2.5"));
+    assert_eq!(stats.best_bid, Some(dec("99")));
+    assert_eq!(stats.best_ask, None);
+
+    let m1 = analytics.bot_metrics(user(1)).unwrap();
+    assert_eq!(m1.taker_trades, 2);
+    assert_eq!(m1.maker_trades, 1);
+    assert_eq!(m1.taker_volume_base, dec("2"));
+    assert_eq!(m1.maker_volume_base, dec("0.5"));
+    assert!(!m1.fees_paid.is_empty());
 }
