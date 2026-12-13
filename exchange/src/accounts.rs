@@ -11,6 +11,31 @@ use crate::{
 };
 
 const FEE_ROUND_DP: u32 = 12;
+const INTERNAL_SCALE: u32 = 18;
+const FEE_ROUND_UNIT_18: i128 = 1_000_000; // 10^(18 - 12)
+const MAX_DECIMAL_MANTISSA: u128 = (1_u128 << 96) - 1;
+
+const POW10: [i128; 19] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeeSchedule {
@@ -31,12 +56,34 @@ impl Default for FeeSchedule {
 pub struct ReservationSnapshot {
     reservation: Reservation,
 }
+
 #[derive(Debug, Clone)]
 struct Reservation {
     user_id: Uuid,
     asset: Asset,
-    remaining_locked: Decimal,
+    remaining_locked: i128,
     limit_price: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct InternalBalance {
+    available: i128,
+    locked: i128,
+}
+
+impl InternalBalance {
+    #[inline]
+    fn total(self) -> i128 {
+        self.available + self.locked
+    }
+
+    #[inline]
+    fn to_balance(self) -> Balance {
+        Balance {
+            available: i128_to_decimal(self.available),
+            locked: i128_to_decimal(self.locked),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,9 +95,9 @@ pub struct AccountValuation {
 
 #[derive(Debug, Default)]
 pub struct Accounts {
-    balances: FxHashMap<(Uuid, Asset), Balance>,
-    deposited_totals: FxHashMap<(Uuid, Asset), Decimal>,
-    fee_vault: FxHashMap<Asset, Decimal>,
+    balances: FxHashMap<(Uuid, Asset), InternalBalance>,
+    deposited_totals: FxHashMap<(Uuid, Asset), i128>,
+    fee_vault: FxHashMap<Asset, i128>,
     reservations: FxHashMap<ClientOrderId, Reservation>,
     user_fees: FxHashMap<Uuid, FeeSchedule>,
     default_fee: FeeSchedule,
@@ -71,17 +118,19 @@ impl Accounts {
     pub fn deposit(&mut self, user_id: Uuid, asset: impl Into<Asset>, amount: Decimal) {
         assert!(amount >= Decimal::ZERO, "deposit amount must be non-negative");
         let asset = asset.into();
-        let norm = amount.normalize();
+        let amount_18 = decimal_to_i128(amount).expect("deposit amount fits fixed-point i128");
         let bal = self.balances.entry((user_id, asset.clone())).or_default();
-        bal.available += norm;
+        bal.available += amount_18;
         *self
             .deposited_totals
             .entry((user_id, asset))
-            .or_default() += norm;
+            .or_default() += amount_18;
     }
 
     pub fn balance(&self, user_id: Uuid, asset: &Asset) -> Option<Balance> {
-        self.balances.get(&(user_id, asset.clone())).copied()
+        self.balances
+            .get(&(user_id, asset.clone()))
+            .map(|b| b.to_balance())
     }
 
     pub fn users(&self) -> Vec<Uuid> {
@@ -96,7 +145,7 @@ impl Accounts {
             .balances
             .iter()
             .filter(|((uid, _), _)| *uid == user_id)
-            .map(|((_, asset), bal)| (asset.clone(), *bal))
+            .map(|((_, asset), bal)| (asset.clone(), bal.to_balance()))
             .collect();
         out.sort_by(|a, b| a.0.0.cmp(&b.0.0));
         out
@@ -105,13 +154,14 @@ impl Accounts {
     pub fn all_balances(&self) -> impl Iterator<Item = (Uuid, &Asset, Balance)> {
         self.balances
             .iter()
-            .map(|((uid, asset), bal)| (*uid, asset, *bal))
+            .map(|((uid, asset), bal)| (*uid, asset, bal.to_balance()))
     }
 
     pub fn deposited_total(&self, user_id: Uuid, asset: &Asset) -> Decimal {
         self.deposited_totals
             .get(&(user_id, asset.clone()))
             .copied()
+            .map(i128_to_decimal)
             .unwrap_or(Decimal::ZERO)
     }
 
@@ -125,7 +175,9 @@ impl Accounts {
             .iter()
             .filter(|((uid, _), _)| *uid == user_id)
             .filter_map(|((_, asset), bal)| {
-                mark_prices.get(asset).map(|px| bal.total() * *px)
+                mark_prices
+                    .get(asset)
+                    .map(|px| i128_to_decimal(bal.total()) * *px)
             })
             .sum();
 
@@ -134,7 +186,7 @@ impl Accounts {
             .iter()
             .filter(|((uid, _), _)| *uid == user_id)
             .filter_map(|((_, asset), dep)| {
-                mark_prices.get(asset).map(|px| *dep * *px)
+                mark_prices.get(asset).map(|px| i128_to_decimal(*dep) * *px)
             })
             .sum();
 
@@ -146,28 +198,36 @@ impl Accounts {
     }
 
     pub fn fee_vault(&self, asset: &Asset) -> Decimal {
-        self.fee_vault.get(asset).copied().unwrap_or(Decimal::ZERO)
+        self.fee_vault
+            .get(asset)
+            .copied()
+            .map(i128_to_decimal)
+            .unwrap_or(Decimal::ZERO)
     }
 
     /// Total circulating balance across all users plus exchange `fee_vault` for an asset.
     pub fn total_supply(&self, asset: &Asset) -> Decimal {
-        let users_sum: Decimal = self
+        let users_sum: i128 = self
             .balances
             .iter()
             .filter(|((_, a), _)| a == asset)
             .map(|(_, b)| b.total())
             .sum();
-        users_sum + self.fee_vault(asset)
+        let fee_sum = self.fee_vault.get(asset).copied().unwrap_or(0);
+        i128_to_decimal(users_sum + fee_sum)
     }
 
     pub fn total_locked(&self, asset: &Asset) -> Decimal {
-        self.balances
+        let sum: i128 = self
+            .balances
             .iter()
             .filter(|((_, a), _)| a == asset)
             .map(|(_, b)| b.locked)
-            .sum()
+            .sum();
+        i128_to_decimal(sum)
     }
 
+    #[inline]
     pub fn fee_schedule(&self, user_id: Uuid) -> FeeSchedule {
         self.user_fees
             .get(&user_id)
@@ -185,42 +245,42 @@ impl Accounts {
         spec: &MarketSpec,
         estimated_market_buy_cost: Decimal,
     ) -> Result<(), ExchangeRejectReason> {
-        let base_qty = try_amount_to_decimal(amount, spec.amount_scale)?;
+        let base_18 = amount_to_i128(amount, spec.amount_scale)?;
 
         match (side, order_type) {
             (OrderSide::Sell, _) => {
-                self.lock_balance(user_id, client_order_id, &spec.base_asset, base_qty, None)
+                self.lock_balance(user_id, client_order_id, &spec.base_asset, base_18, None)
             }
             (OrderSide::Buy, OrderType::Limit { price, .. }) => {
-                let norm_price = price.0.normalize();
-                if norm_price <= Decimal::ZERO {
+                if price.0 <= Decimal::ZERO {
                     return Err(ExchangeRejectReason::Engine(
                         match_engine::RejectReason::InvalidPrice,
                     ));
                 }
-                let needed = norm_price
-                    .checked_mul(base_qty)
-                    .ok_or(ExchangeRejectReason::InsufficientBalance)?
-                    .normalize();
+                let needed_18 = mul_price_amount_18(price.0, amount, spec.amount_scale)
+                    .ok_or(ExchangeRejectReason::InsufficientBalance)?;
                 self.lock_balance(
                     user_id,
                     client_order_id,
                     &spec.quote_asset,
-                    needed,
-                    Some(norm_price),
+                    needed_18,
+                    Some(price.0),
                 )
             }
             (OrderSide::Buy, OrderType::Market) => {
-                let avail = self
-                    .balance(user_id, &spec.quote_asset)
+                let est_18 = decimal_to_i128(estimated_market_buy_cost)
+                    .ok_or(ExchangeRejectReason::InsufficientBalance)?;
+                let avail_18 = self
+                    .balances
+                    .get(&(user_id, spec.quote_asset.clone()))
                     .map(|b| b.available)
-                    .unwrap_or(Decimal::ZERO);
-                if avail < estimated_market_buy_cost {
+                    .unwrap_or(0);
+                if avail_18 < est_18 {
                     return Err(ExchangeRejectReason::InsufficientBalance);
                 }
                 // Temporarily lock available quote for atomic synchronous market sweep;
                 // unused remainder is always unlocked right after `engine.process`.
-                self.lock_balance(user_id, client_order_id, &spec.quote_asset, avail, None)
+                self.lock_balance(user_id, client_order_id, &spec.quote_asset, avail_18, None)
             }
         }
     }
@@ -230,21 +290,21 @@ impl Accounts {
         user_id: Uuid,
         client_order_id: ClientOrderId,
         asset: &Asset,
-        needed: Decimal,
+        needed_18: i128,
         limit_price: Option<Decimal>,
     ) -> Result<(), ExchangeRejectReason> {
         let bal = self.balances.entry((user_id, asset.clone())).or_default();
-        if bal.available < needed {
+        if bal.available < needed_18 {
             return Err(ExchangeRejectReason::InsufficientBalance);
         }
-        bal.available -= needed;
-        bal.locked += needed;
+        bal.available -= needed_18;
+        bal.locked += needed_18;
         self.reservations.insert(
             client_order_id,
             Reservation {
                 user_id,
                 asset: asset.clone(),
-                remaining_locked: needed,
+                remaining_locked: needed_18,
                 limit_price,
             },
         );
@@ -252,6 +312,7 @@ impl Accounts {
     }
 
     /// Settles a matched trade. Returns `(buyer_fee, seller_fee)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn settle_trade(
         &mut self,
         buyer_id: Uuid,
@@ -264,10 +325,9 @@ impl Accounts {
         amount: Amount,
         spec: &MarketSpec,
     ) -> (Decimal, Decimal) {
-        let base_qty = try_amount_to_decimal(amount, spec.amount_scale)
-            .expect("matched amount fits Decimal");
-        let trade_price = price.normalize();
-        let quote_qty = (trade_price * base_qty).normalize();
+        let base_18 = amount_to_i128(amount, spec.amount_scale).expect("matched amount fits i128");
+        let quote_18 =
+            mul_price_amount_18(price, amount, spec.amount_scale).expect("quote qty fits i128");
 
         // 1. Debit buyer locked quote (plus price improvement refund if limit buy)
         let buyer_res = self
@@ -275,12 +335,15 @@ impl Accounts {
             .get_mut(&buyer_order_id)
             .expect("buyer reservation must exist");
         let debit_locked = match buyer_res.limit_price {
-            Some(limit_p) => (limit_p * base_qty).normalize(),
-            None => quote_qty,
+            Some(limit_p) => {
+                mul_price_amount_18(limit_p, amount, spec.amount_scale).expect("limit quote fits")
+            }
+            None => quote_18,
         };
-        let improvement = (debit_locked - quote_qty).max(Decimal::ZERO);
+        let improvement = (debit_locked - quote_18).max(0);
         let actual_debit = min(buyer_res.remaining_locked, debit_locked);
         buyer_res.remaining_locked -= actual_debit;
+        let remove_buyer_res = buyer_res.remaining_locked == 0;
 
         let buyer_quote = self
             .balances
@@ -289,7 +352,7 @@ impl Accounts {
         buyer_quote.locked -= actual_debit;
         buyer_quote.available += improvement;
 
-        if buyer_res.remaining_locked.is_zero() {
+        if remove_buyer_res {
             self.reservations.remove(&buyer_order_id);
         }
 
@@ -298,25 +361,29 @@ impl Accounts {
             OrderRole::Maker => self.fee_schedule(buyer_id).maker_rate,
             OrderRole::Taker => self.fee_schedule(buyer_id).taker_rate,
         };
-        let buyer_fee = compute_fee(base_qty, buyer_rate);
+        let buyer_fee_18 = compute_fee_18(base_18, buyer_rate);
         self.balances
             .entry((buyer_id, spec.base_asset.clone()))
             .or_default()
-            .available += base_qty - buyer_fee;
-        *self.fee_vault.entry(spec.base_asset.clone()).or_default() += buyer_fee;
+            .available += base_18 - buyer_fee_18;
+        if buyer_fee_18 != 0 {
+            *self.fee_vault.entry(spec.base_asset.clone()).or_default() += buyer_fee_18;
+        }
 
         // 3. Debit seller locked base
         let seller_res = self
             .reservations
             .get_mut(&seller_order_id)
             .expect("seller reservation must exist");
-        let seller_debit = min(seller_res.remaining_locked, base_qty);
+        let seller_debit = min(seller_res.remaining_locked, base_18);
         seller_res.remaining_locked -= seller_debit;
+        let remove_seller_res = seller_res.remaining_locked == 0;
+
         self.balances
             .entry((seller_id, spec.base_asset.clone()))
             .or_default()
             .locked -= seller_debit;
-        if seller_res.remaining_locked.is_zero() {
+        if remove_seller_res {
             self.reservations.remove(&seller_order_id);
         }
 
@@ -325,21 +392,23 @@ impl Accounts {
             OrderRole::Maker => self.fee_schedule(seller_id).maker_rate,
             OrderRole::Taker => self.fee_schedule(seller_id).taker_rate,
         };
-        let seller_fee = compute_fee(quote_qty, seller_rate);
+        let seller_fee_18 = compute_fee_18(quote_18, seller_rate);
         self.balances
             .entry((seller_id, spec.quote_asset.clone()))
             .or_default()
-            .available += quote_qty - seller_fee;
-        *self.fee_vault.entry(spec.quote_asset.clone()).or_default() += seller_fee;
+            .available += quote_18 - seller_fee_18;
+        if seller_fee_18 != 0 {
+            *self.fee_vault.entry(spec.quote_asset.clone()).or_default() += seller_fee_18;
+        }
 
-        (buyer_fee, seller_fee)
+        (i128_to_decimal(buyer_fee_18), i128_to_decimal(seller_fee_18))
     }
 
     pub fn release_reservation(&mut self, order_id: ClientOrderId) {
         let Some(res) = self.reservations.remove(&order_id) else {
             return;
         };
-        if res.remaining_locked.is_zero() {
+        if res.remaining_locked == 0 {
             return;
         }
         let bal = self
@@ -361,22 +430,19 @@ impl Accounts {
         new_price: Decimal,
         spec: &MarketSpec,
     ) -> Result<ReservationSnapshot, ExchangeRejectReason> {
-        let base_qty = try_amount_to_decimal(new_amount, spec.amount_scale)?;
-        let norm_price = new_price.normalize();
-        if norm_price <= Decimal::ZERO {
+        let base_18 = amount_to_i128(new_amount, spec.amount_scale)?;
+        if new_price <= Decimal::ZERO {
             return Err(ExchangeRejectReason::Engine(
                 match_engine::RejectReason::InvalidPrice,
             ));
         }
 
-        let (needed, new_limit_price) = match side {
-            OrderSide::Sell => (base_qty, None),
+        let (needed_18, new_limit_price) = match side {
+            OrderSide::Sell => (base_18, None),
             OrderSide::Buy => {
-                let quote_needed = norm_price
-                    .checked_mul(base_qty)
-                    .ok_or(ExchangeRejectReason::InsufficientBalance)?
-                    .normalize();
-                (quote_needed, Some(norm_price))
+                let quote_18 = mul_price_amount_18(new_price, new_amount, spec.amount_scale)
+                    .ok_or(ExchangeRejectReason::InsufficientBalance)?;
+                (quote_18, Some(new_price))
             }
         };
 
@@ -391,15 +457,15 @@ impl Accounts {
             .entry((old_res.user_id, old_res.asset.clone()))
             .or_default();
 
-        if needed > old_res.remaining_locked {
-            let extra = needed - old_res.remaining_locked;
+        if needed_18 > old_res.remaining_locked {
+            let extra = needed_18 - old_res.remaining_locked;
             if bal.available < extra {
                 return Err(ExchangeRejectReason::InsufficientBalance);
             }
             bal.available -= extra;
             bal.locked += extra;
-        } else if needed < old_res.remaining_locked {
-            let refund = min(bal.locked, old_res.remaining_locked - needed);
+        } else if needed_18 < old_res.remaining_locked {
+            let refund = min(bal.locked, old_res.remaining_locked - needed_18);
             bal.locked -= refund;
             bal.available += refund;
         }
@@ -408,7 +474,7 @@ impl Accounts {
             .reservations
             .get_mut(&client_order_id)
             .expect("reservation checked above");
-        res.remaining_locked = needed;
+        res.remaining_locked = needed_18;
         res.limit_price = new_limit_price;
 
         Ok(ReservationSnapshot {
@@ -426,7 +492,7 @@ impl Accounts {
             .reservations
             .get(&client_order_id)
             .map(|r| r.remaining_locked)
-            .unwrap_or(Decimal::ZERO);
+            .unwrap_or(0);
 
         let bal = self
             .balances
@@ -462,10 +528,101 @@ pub fn try_amount_to_decimal(
     Ok(Decimal::from_i128_with_scale(val, amount_scale).normalize())
 }
 
-fn compute_fee(received: Decimal, rate: Decimal) -> Decimal {
-    if rate <= Decimal::ZERO {
+#[inline]
+fn amount_to_i128(amount: Amount, amount_scale: u32) -> Result<i128, ExchangeRejectReason> {
+    if !amount.is_positive() || amount > Amount::MAX_ORDER {
+        return Err(ExchangeRejectReason::Engine(
+            match_engine::RejectReason::InvalidAmount,
+        ));
+    }
+    let raw = i128::try_from(amount.raw())
+        .map_err(|_| ExchangeRejectReason::Engine(match_engine::RejectReason::InvalidAmount))?;
+    if amount_scale <= INTERNAL_SCALE {
+        raw.checked_mul(POW10[(INTERNAL_SCALE - amount_scale) as usize])
+            .ok_or(ExchangeRejectReason::Engine(
+                match_engine::RejectReason::InvalidAmount,
+            ))
+    } else {
+        decimal_to_i128(Decimal::from_i128_with_scale(raw, amount_scale)).ok_or(
+            ExchangeRejectReason::Engine(match_engine::RejectReason::InvalidAmount),
+        )
+    }
+}
+
+#[inline]
+fn decimal_to_i128(d: Decimal) -> Option<i128> {
+    let scale = d.scale();
+    if scale <= INTERNAL_SCALE
+        && let Some(scaled) = d
+            .mantissa()
+            .checked_mul(POW10[(INTERNAL_SCALE - scale) as usize])
+    {
+        return Some(scaled);
+    }
+    let rounded = d.round_dp_with_strategy(INTERNAL_SCALE, RoundingStrategy::MidpointAwayFromZero);
+    let r_scale = rounded.scale();
+    if r_scale <= INTERNAL_SCALE {
+        rounded
+            .mantissa()
+            .checked_mul(POW10[(INTERNAL_SCALE - r_scale) as usize])
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn mul_price_amount_18(price: Decimal, amount: Amount, amount_scale: u32) -> Option<i128> {
+    let total_scale = amount_scale + price.scale();
+    if total_scale <= INTERNAL_SCALE {
+        let raw = i128::try_from(amount.raw()).ok()?;
+        if let Some(prod) = raw.checked_mul(price.mantissa())
+            && let Some(scaled) = prod.checked_mul(POW10[(INTERNAL_SCALE - total_scale) as usize])
+        {
+            return Some(scaled);
+        }
+    }
+    let qty_dec = try_amount_to_decimal(amount, amount_scale).ok()?;
+    let prod = price.normalize().checked_mul(qty_dec)?;
+    decimal_to_i128(prod)
+}
+
+#[inline]
+fn compute_fee_18(received_18: i128, rate: Decimal) -> i128 {
+    if rate <= Decimal::ZERO || received_18 <= 0 {
+        return 0;
+    }
+    let rate_scale = rate.scale();
+    if rate_scale <= FEE_ROUND_DP
+        && let Some(num) = received_18.checked_mul(rate.mantissa())
+    {
+        let denom = POW10[rate_scale as usize] * FEE_ROUND_UNIT_18;
+        let rounded_12 = (num + denom / 2) / denom;
+        let fee_18 = rounded_12 * FEE_ROUND_UNIT_18;
+        return fee_18.min(received_18).max(0);
+    }
+    let rec_dec = i128_to_decimal(received_18);
+    let raw = (rec_dec * rate)
+        .round_dp_with_strategy(FEE_ROUND_DP, RoundingStrategy::MidpointAwayFromZero);
+    decimal_to_i128(raw.min(rec_dec).max(Decimal::ZERO)).unwrap_or(0)
+}
+
+#[inline]
+fn i128_to_decimal(mut val: i128) -> Decimal {
+    if val == 0 {
         return Decimal::ZERO;
     }
-    let raw = (received * rate).round_dp_with_strategy(FEE_ROUND_DP, RoundingStrategy::MidpointAwayFromZero);
-    raw.min(received).max(Decimal::ZERO).normalize()
+    let mut scale = INTERNAL_SCALE;
+    while scale >= 6 && val % 1_000_000 == 0 {
+        val /= 1_000_000;
+        scale -= 6;
+    }
+    while scale > 0 && val % 10 == 0 {
+        val /= 10;
+        scale -= 1;
+    }
+    while scale > 0 && val.unsigned_abs() > MAX_DECIMAL_MANTISSA {
+        val /= 10;
+        scale -= 1;
+    }
+    Decimal::from_i128_with_scale(val, scale)
 }

@@ -186,7 +186,8 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
 
     #[allow(clippy::too_many_arguments)]
     fn settle_matched_trade(
-        &mut self,
+        oms: &mut Oms,
+        accounts: &mut Accounts,
         symbol: &Symbol,
         taker_user_id: Uuid,
         taker_side: OrderSide,
@@ -197,7 +198,7 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
         reports: &mut Vec<ExecutionReport>,
         market_events: &mut Vec<MarketEvent>,
     ) {
-        let maker_side = self.oms.on_maker_fill(trade.maker_order_id, trade.amount);
+        let maker_side = oms.on_maker_fill(trade.maker_order_id, trade.amount);
         let (buyer_order_id, seller_order_id, buyer_role, seller_role) = match taker_side {
             OrderSide::Buy => (
                 trade.taker_order_id,
@@ -213,7 +214,7 @@ impl<C: Clock, E: Engine> SpotExchange<C, E> {
             ),
         };
 
-        let (buyer_fee, seller_fee) = self.accounts.settle_trade(
+        let (buyer_fee, seller_fee) = accounts.settle_trade(
             trade.buyer_id,
             trade.seller_id,
             buyer_order_id,
@@ -294,12 +295,12 @@ impl<C: Clock> SpotExchange<C, MatchEngine> {
 
 impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
     fn place_order(&mut self, cmd: PlaceOrderCmd) -> ExchangeOutput {
-        let Some(market) = self.markets.get(&cmd.symbol) else {
+        let Some(market) = self.markets.get_mut(&cmd.symbol) else {
             return self.reject_place(&cmd, ExchangeRejectReason::SymbolNotFound);
         };
-        let spec = market.spec.clone();
+        let spec = &market.spec;
 
-        if let Err(reason) = self.oms.pre_check_new_order(&cmd, &spec) {
+        if let Err(reason) = self.oms.pre_check_new_order(&cmd, spec) {
             return self.reject_place(&cmd, reason);
         }
 
@@ -326,7 +327,7 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             cmd.side,
             cmd.amount,
             &cmd.order_type,
-            &spec,
+            spec,
             est_market_buy,
         ) {
             return self.reject_place(&cmd, reason);
@@ -340,12 +341,7 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             order_type: cmd.order_type.clone(),
         };
 
-        let engine_events = self
-            .markets
-            .get_mut(&cmd.symbol)
-            .expect("market checked above")
-            .engine
-            .process(incoming);
+        let engine_events = market.engine.process(incoming);
 
         let ts_ns = self.clock.now_ns();
         let seq = self.journal.alloc_seq();
@@ -377,12 +373,14 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
                 }
                 EngineEvent::TradeExecuted(trade) => {
                     book_changed = true;
-                    self.settle_matched_trade(
+                    Self::settle_matched_trade(
+                        &mut self.oms,
+                        &mut self.accounts,
                         &cmd.symbol,
                         cmd.user_id,
                         cmd.side,
                         &trade,
-                        &spec,
+                        spec,
                         seq,
                         ts_ns,
                         &mut reports,
@@ -445,9 +443,8 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             }
         }
 
-        if book_changed
-            && let Some(bbo) = self.bbo(&cmd.symbol)
-        {
+        if book_changed {
+            let bbo = market.engine.bbo();
             market_events.push(MarketEvent {
                 seq,
                 ts_ns,
@@ -461,20 +458,15 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
     }
 
     fn cancel_order(&mut self, cmd: CancelOrderCmd) -> ExchangeOutput {
-        if !self.markets.contains_key(&cmd.symbol) {
+        let Some(market) = self.markets.get_mut(&cmd.symbol) else {
             return self.reject_cancel(&cmd, ExchangeRejectReason::SymbolNotFound);
-        }
+        };
 
         if let Err(reason) = self.oms.pre_check_cancel(&cmd) {
             return self.reject_cancel(&cmd, reason);
         }
 
-        let engine_event = self
-            .markets
-            .get_mut(&cmd.symbol)
-            .expect("market checked above")
-            .engine
-            .cancel_order(cmd.client_order_id);
+        let engine_event = market.engine.cancel_order(cmd.client_order_id);
 
         let Some(EngineEvent::OrderCancelled {
             order_id,
@@ -501,27 +493,26 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
                 reason,
             },
         };
-        let mut market_events = Vec::new();
-        if let Some(bbo) = self.bbo(&cmd.symbol) {
-            market_events.push(MarketEvent {
-                seq,
-                ts_ns,
-                symbol: cmd.symbol.clone(),
-                payload: MarketPayload::Bbo(bbo),
-            });
-        }
+        let mut market_events = Vec::with_capacity(1);
+        let bbo = market.engine.bbo();
+        market_events.push(MarketEvent {
+            seq,
+            ts_ns,
+            symbol: cmd.symbol.clone(),
+            payload: MarketPayload::Bbo(bbo),
+        });
 
         self.journal
             .append(seq, ts_ns, cmd.symbol, vec![report], market_events)
     }
 
     fn amend_order(&mut self, cmd: AmendOrderCmd) -> ExchangeOutput {
-        let Some(market) = self.markets.get(&cmd.symbol) else {
+        let Some(market) = self.markets.get_mut(&cmd.symbol) else {
             return self.reject_amend(&cmd, ExchangeRejectReason::SymbolNotFound);
         };
-        let spec = market.spec.clone();
+        let spec = &market.spec;
 
-        let tracked = match self.oms.pre_check_amend(&cmd, &spec) {
+        let tracked = match self.oms.pre_check_amend(&cmd, spec) {
             Ok(order) => order.clone(),
             Err(reason) => return self.reject_amend(&cmd, reason),
         };
@@ -536,23 +527,18 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             tracked.side,
             target_amount,
             target_price.0,
-            &spec,
+            spec,
         ) {
             Ok(snap) => snap,
             Err(reason) => return self.reject_amend(&cmd, reason),
         };
 
-        let engine_events = self
-            .markets
-            .get_mut(&cmd.symbol)
-            .expect("market checked above")
-            .engine
-            .amend_order(AmendOrder {
-                client_order_id: cmd.client_order_id,
-                new_amount: cmd.new_amount,
-                new_price: cmd.new_price,
-                post_only: cmd.post_only,
-            });
+        let engine_events = market.engine.amend_order(AmendOrder {
+            client_order_id: cmd.client_order_id,
+            new_amount: cmd.new_amount,
+            new_price: cmd.new_price,
+            post_only: cmd.post_only,
+        });
 
         let ts_ns = self.clock.now_ns();
         let seq = self.journal.alloc_seq();
@@ -608,12 +594,14 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
                 }
                 EngineEvent::TradeExecuted(trade) => {
                     book_changed = true;
-                    self.settle_matched_trade(
+                    Self::settle_matched_trade(
+                        &mut self.oms,
+                        &mut self.accounts,
                         &cmd.symbol,
                         cmd.user_id,
                         tracked.side,
                         &trade,
-                        &spec,
+                        spec,
                         seq,
                         ts_ns,
                         &mut reports,
@@ -670,9 +658,8 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
             self.oms.mark_filled(cmd.client_order_id);
         }
 
-        if book_changed
-            && let Some(bbo) = self.bbo(&cmd.symbol)
-        {
+        if book_changed {
+            let bbo = market.engine.bbo();
             market_events.push(MarketEvent {
                 seq,
                 ts_ns,
@@ -798,38 +785,45 @@ impl<C: Clock, E: Engine> Exchange for SpotExchange<C, E> {
 fn estimate_market_buy_cost<E: Engine>(
     market: &Market<E>,
     cmd: &PlaceOrderCmd,
-    mut skip_raw: u128,
+    skip_raw_init: u128,
 ) -> Result<Decimal, ExchangeRejectReason> {
     // Validates amount bounds first so InvalidAmount takes precedence over InsufficientBalance.
     let _ = try_amount_to_decimal(cmd.amount, market.spec.amount_scale)?;
-    let snapshot = market.engine.depth(usize::MAX);
-    let mut need_raw = cmd.amount.raw();
-    let mut total_cost = Decimal::ZERO;
 
-    for lvl in &snapshot.asks {
-        let mut lvl_raw = lvl.amount.raw();
-        if skip_raw > 0 {
-            let skipped = min(skip_raw, lvl_raw);
-            skip_raw -= skipped;
-            lvl_raw -= skipped;
+    for limit in [16usize, 128, usize::MAX] {
+        let snapshot = market.engine.depth(limit);
+        let mut skip_raw = skip_raw_init;
+        let mut need_raw = cmd.amount.raw();
+        let mut total_cost = Decimal::ZERO;
+
+        for lvl in &snapshot.asks {
+            let mut lvl_raw = lvl.amount.raw();
+            if skip_raw > 0 {
+                let skipped = min(skip_raw, lvl_raw);
+                skip_raw -= skipped;
+                lvl_raw -= skipped;
+            }
+            if lvl_raw == 0 {
+                continue;
+            }
+            if need_raw == 0 {
+                break;
+            }
+            let take_raw = min(need_raw, lvl_raw);
+            let take_dec = try_amount_to_decimal(Amount::new(take_raw), market.spec.amount_scale)?;
+            let cost = lvl
+                .price
+                .0
+                .checked_mul(take_dec)
+                .ok_or(ExchangeRejectReason::InsufficientBalance)?;
+            total_cost += cost;
+            need_raw -= take_raw;
         }
-        if lvl_raw == 0 {
-            continue;
+
+        if need_raw == 0 || snapshot.asks.len() < limit || limit == usize::MAX {
+            return Ok(total_cost);
         }
-        if need_raw == 0 {
-            break;
-        }
-        let take_raw = min(need_raw, lvl_raw);
-        let take_dec = try_amount_to_decimal(Amount::new(take_raw), market.spec.amount_scale)?;
-        let cost = lvl
-            .price
-            .0
-            .normalize()
-            .checked_mul(take_dec)
-            .ok_or(ExchangeRejectReason::InsufficientBalance)?;
-        total_cost += cost;
-        need_raw -= take_raw;
     }
 
-    Ok(total_cost.normalize())
+    Ok(Decimal::ZERO)
 }

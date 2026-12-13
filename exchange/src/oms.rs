@@ -116,7 +116,8 @@ impl Oms {
         spec: &MarketSpec,
     ) -> Result<(), ExchangeRejectReason> {
         if self.active_orders.contains_key(&cmd.client_order_id)
-            || self.closed_orders.contains_key(&cmd.client_order_id)
+            || (!self.closed_orders.is_empty()
+                && self.closed_orders.contains_key(&cmd.client_order_id))
         {
             return Err(ExchangeRejectReason::DuplicateClientOrderId);
         }
@@ -218,6 +219,9 @@ impl Oms {
     }
 
     pub fn open_sell_amount(&self, user_id: Uuid, symbol: &Symbol) -> u128 {
+        if self.active_orders.is_empty() {
+            return 0;
+        }
         self.active_orders
             .values()
             .filter(|o| {
